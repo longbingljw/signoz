@@ -192,7 +192,24 @@ func (s *oceanBaseStore) snapshotTraceBatch(ctx context.Context, org, space stri
 			return nil, err
 		}
 	}
+	result, size, err := batchTraceSourceResult(ids, sources, generation)
+	if err != nil {
+		return nil, err
+	}
+	if size > projectionBatchPayloadLimit {
+		return readModelUnsupported("source_batch_payload_limit"), nil
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// batchTraceSourceResult sizes only the envelope and unsupported receipts.
+// Each compacted Span was already sized during the bounded database scan.
+func batchTraceSourceResult(ids []string, sources map[string]*batchTraceSource, generation int64) (map[string]any, int, error) {
 	data := make([]any, 0, len(ids))
+	spanBytes := 0
 	for _, id := range ids {
 		source := sources[id]
 		reason := ""
@@ -209,18 +226,23 @@ func (s *oceanBaseStore) snapshotTraceBatch(ctx context.Context, org, space stri
 			data = append(data, receipt)
 			continue
 		}
-		data = append(data, map[string]any{"supported": true, "source_user_id": source.user, "source_agent_product": source.product, "scope_valid": source.valid, "contract": "native-trace-source-v1", "trace_id": id, "source_revision": source.revision, "maintenance_generation": generation, "span_count": source.count, "min_timestamp": strconv.FormatInt(source.min, 10), "max_timestamp": strconv.FormatInt(source.max, 10), "complete": true, "spans": source.spans})
+		if n := len(source.spans); n > 0 {
+			// The empty array already includes both brackets. Add the exact
+			// marshaled row lengths and the n-1 commas between its elements.
+			spanBytes += source.wireBytes - n*encodedSpanByteAllowance + (n - 1)
+		}
+		data = append(data, map[string]any{"supported": true, "source_user_id": source.user, "source_agent_product": source.product, "scope_valid": source.valid, "contract": "native-trace-source-v1", "trace_id": id, "source_revision": source.revision, "maintenance_generation": generation, "span_count": source.count, "min_timestamp": strconv.FormatInt(source.min, 10), "max_timestamp": strconv.FormatInt(source.max, 10), "complete": true, "spans": source.spans[:0]})
 	}
 	result := map[string]any{"supported": true, "contract": "native-trace-source-batch-v1", "data": data}
 	size, err := encodedSpanBytes(result)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	if size > projectionBatchPayloadLimit {
-		return readModelUnsupported("source_batch_payload_limit"), nil
+	for i, id := range ids {
+		item := data[i].(map[string]any)
+		if _, ok := item["spans"]; ok {
+			item["spans"] = sources[id].spans
+		}
 	}
-	if err = tx.Commit(); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return result, size + spanBytes, nil
 }

@@ -126,8 +126,14 @@ func initializeProjectionModels(ctx context.Context, db *sql.DB, prefix string) 
 		return false, stderrors.Join(statisticsErr, err)
 	}
 	// Durable OFF may make the initializer return nil without adding new
-	// columns. Keep recovery pending until the metrics optimization is proven.
+	// columns. Keep recovery pending until all optional summaries are ready.
 	if ready, err := ingest.TraceProjectionMetricsWindowColumnsReady(ctx, db, prefix); err != nil || !ready {
+		return false, stderrors.Join(statisticsErr, err)
+	}
+	if ready, err := ingest.TraceProjectionTopicsReady(ctx, db, prefix); err != nil || !ready {
+		return false, stderrors.Join(statisticsErr, err)
+	}
+	if ready, err := ingest.TraceProjectionModelsReady(ctx, db, prefix); err != nil || !ready {
 		return false, stderrors.Join(statisticsErr, err)
 	}
 	if statisticsErr != nil {

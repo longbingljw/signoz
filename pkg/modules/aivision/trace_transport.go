@@ -105,10 +105,12 @@ func compactNativeSpan(row map[string]any) error {
 	return nil
 }
 
+const encodedSpanByteAllowance = 128
+
 func encodedSpanBytes(row map[string]any) (int, error) {
 	encoded, err := json.Marshal(row)
 	if err != nil {
 		return 0, err
 	}
-	return len(encoded) + 128, nil
+	return len(encoded) + encodedSpanByteAllowance, nil
 }

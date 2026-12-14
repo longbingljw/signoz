@@ -506,6 +506,7 @@ func (s *oceanBaseStore) sessionReadModelPage(ctx context.Context, org string, p
 			if e != nil {
 				return nil, fmt.Errorf("invalid session preview row: %w", e)
 			}
+			delete(canonical, "_contentIndexV1")
 			canonical["ioPreview"], canonical["sourceRevision"] = preview, raw["source_revision"]
 			if p.Keyword == "" {
 				canonical["attributes.gen_ai.input.messages"], canonical["attributes.gen_ai.output.messages"] = nil, nil

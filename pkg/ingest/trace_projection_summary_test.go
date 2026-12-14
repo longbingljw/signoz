@@ -50,6 +50,67 @@ func TestProjectionSummaryCapabilityRejectsUnstoredOrChangedExpressions(t *testi
 	}
 }
 
+func TestProjectionTopicsCapability(t *testing.T) {
+	for _, tc := range []struct {
+		name, maskType, maskExpr, sourcesExtra, sourcesExpr string
+		ready                                               bool
+	}{
+		{"signed", "bigint", TraceProjectionTopicsMaskExpression, "STORED GENERATED", TraceProjectionTopicsSourcesExpression, true},
+		{"signed_width", "bigint(20)", TraceProjectionTopicsMaskExpression, "STORED GENERATED", TraceProjectionTopicsSourcesExpression, true},
+		{"unsigned", "bigint(20) unsigned", TraceProjectionTopicsMaskExpression, "", "", false},
+		{"wrong_mask", "bigint", "0", "", "", false},
+		{"missing_sources", "bigint", TraceProjectionTopicsMaskExpression, "", "", false},
+		{"virtual_sources", "bigint", TraceProjectionTopicsMaskExpression, "VIRTUAL GENERATED", TraceProjectionTopicsSourcesExpression, false},
+		{"wrong_sources", "bigint", TraceProjectionTopicsMaskExpression, "STORED GENERATED", "JSON_EXTRACT(row_json,'$.other')", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			const probe = "SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION"
+			mock.ExpectQuery(probe).WithArgs("test_trace_projections", TraceProjectionTopicsMaskColumn).WillReturnRows(projectionSummaryColumnRows(tc.maskType, "STORED GENERATED", tc.maskExpr))
+			if tc.name == "missing_sources" {
+				mock.ExpectQuery(probe).WithArgs("test_trace_projections", TraceProjectionTopicsSourcesColumn).WillReturnError(sql.ErrNoRows)
+			} else if tc.sourcesExpr != "" {
+				mock.ExpectQuery(probe).WithArgs("test_trace_projections", TraceProjectionTopicsSourcesColumn).WillReturnRows(projectionSummaryColumnRows("longtext", tc.sourcesExtra, tc.sourcesExpr))
+			}
+			ready, err := TraceProjectionTopicsReady(context.Background(), db, "test")
+			require.NoError(t, err)
+			require.Equal(t, tc.ready, ready)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestProjectionModelsCapability(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, extra, expression string
+		ready                         bool
+	}{
+		{"stored", "longtext", "STORED GENERATED", TraceProjectionModelsExpression, true},
+		{"short_type", "text", "STORED GENERATED", TraceProjectionModelsExpression, false},
+		{"wrong_path", "longtext", "STORED GENERATED", TraceProjectionTopicsSourcesExpression, false},
+		{"virtual", "longtext", "VIRTUAL GENERATED", TraceProjectionModelsExpression, false},
+		{"missing", "", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			probe := mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", TraceProjectionModelsColumn)
+			if tc.kind == "" {
+				probe.WillReturnError(sql.ErrNoRows)
+			} else {
+				probe.WillReturnRows(projectionSummaryColumnRows(tc.kind, tc.extra, tc.expression))
+			}
+			ready, err := TraceProjectionModelsReady(context.Background(), db, "test")
+			require.NoError(t, err)
+			require.Equal(t, tc.ready, ready)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestProjectionSummaryMigrationUsesOneAlterForOnlyMissingColumns(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string
@@ -59,6 +120,15 @@ func TestProjectionSummaryMigrationUsesOneAlterForOnlyMissingColumns(t *testing.
 		{"all_missing", map[string]bool{}, false},
 		{"partial_existing", map[string]bool{TraceProjectionMetadataColumn: true, TraceProjectionMetricsVersionColumn: true}, false},
 		{"upgrade_existing_summaries", map[string]bool{TraceProjectionMetadataColumn: true, TraceProjectionContentColumn: true, TraceProjectionMetricsVersionColumn: true, TraceProjectionOperationPreviewsColumn: true}, false},
+		{"upgrade_pre_topic_columns", map[string]bool{
+			TraceProjectionMetadataColumn: true, TraceProjectionContentColumn: true, TraceProjectionMetricsVersionColumn: true,
+			TraceProjectionOperationPreviewsColumn: true, TraceProjectionMetricsColumn: true, TraceProjectionRowKeysColumn: true,
+		}, false},
+		{"upgrade_topics_without_models", map[string]bool{
+			TraceProjectionMetadataColumn: true, TraceProjectionContentColumn: true, TraceProjectionMetricsVersionColumn: true,
+			TraceProjectionOperationPreviewsColumn: true, TraceProjectionMetricsColumn: true, TraceProjectionRowKeysColumn: true,
+			TraceProjectionTopicsMaskColumn: true, TraceProjectionTopicsSourcesColumn: true,
+		}, false},
 		{"completed_before_lease", map[string]bool{}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -69,7 +139,7 @@ func TestProjectionSummaryMigrationUsesOneAlterForOnlyMissingColumns(t *testing.
 			for _, column := range traceProjectionSummaryColumns() {
 				expect := mock.ExpectQuery(probe).WithArgs("test_trace_projections", column[0])
 				if tc.existing[column[0]] {
-					expect.WillReturnRows(projectionSummaryColumnRows("longtext", "STORED GENERATED", column[2]))
+					expect.WillReturnRows(projectionSummaryColumnRows(column[1], "STORED GENERATED", column[2]))
 				} else {
 					expect.WillReturnError(sql.ErrNoRows)
 				}
@@ -80,7 +150,7 @@ func TestProjectionSummaryMigrationUsesOneAlterForOnlyMissingColumns(t *testing.
 			for _, column := range traceProjectionSummaryColumns() {
 				expect := mock.ExpectQuery(probe).WithArgs("test_trace_projections", column[0])
 				if tc.existing[column[0]] || tc.completedBeforeLease {
-					expect.WillReturnRows(projectionSummaryColumnRows("longtext", "STORED GENERATED", column[2]))
+					expect.WillReturnRows(projectionSummaryColumnRows(column[1], "STORED GENERATED", column[2]))
 				} else {
 					expect.WillReturnError(sql.ErrNoRows)
 					additions = append(additions, "ADD COLUMN "+column[0]+" "+column[1]+" GENERATED ALWAYS AS ("+column[2]+") STORED")
@@ -90,7 +160,7 @@ func TestProjectionSummaryMigrationUsesOneAlterForOnlyMissingColumns(t *testing.
 				mock.ExpectExec("^" + regexp.QuoteMeta("ALTER TABLE `test_trace_projections` "+strings.Join(additions, ",")) + "$").WillReturnResult(sqlmock.NewResult(0, 0))
 			}
 			for _, column := range traceProjectionSummaryColumns() {
-				mock.ExpectQuery(probe).WithArgs("test_trace_projections", column[0]).WillReturnRows(projectionSummaryColumnRows("longtext", "STORED GENERATED", column[2]))
+				mock.ExpectQuery(probe).WithArgs("test_trace_projections", column[0]).WillReturnRows(projectionSummaryColumnRows(column[1], "STORED GENERATED", column[2]))
 			}
 			expectProjectionSummaryMigrationRelease(mock)
 			require.NoError(t, InitializeTraceProjectionSummaries(context.Background(), db, "test"))
@@ -116,7 +186,7 @@ func TestProjectionSummaryMigrationRechecksConflictBeforeAnyAlter(t *testing.T) 
 	require.NoError(t, err)
 	defer db.Close()
 	probe := "SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION"
-	for range 6 {
+	for range traceProjectionSummaryColumns() {
 		mock.ExpectQuery(probe).WillReturnError(sql.ErrNoRows)
 	}
 	expectProjectionSummaryMigrationLease(mock)
@@ -143,7 +213,7 @@ func TestProjectionSummaryMigrationPreservesConflictAndDurableOff(t *testing.T) 
 			if conflict {
 				mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WillReturnRows(projectionSummaryColumnRows("longtext", "", "'{}'"))
 			} else {
-				for range 6 {
+				for range traceProjectionSummaryColumns() {
 					mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WillReturnError(sql.ErrNoRows)
 				}
 				mock.ExpectQuery("SELECT generation FROM").WillReturnError(sql.ErrNoRows)
@@ -186,6 +256,10 @@ func TestOceanBaseProjectionSummaryColumnsBackfillAndUpdates(t *testing.T) {
 	require.NoError(t, err)
 	_, err = db.Exec("INSERT INTO "+tableName(prefix, "trace_projections")+" VALUES (1,?)", string(body))
 	require.NoError(t, err)
+	const topicSources = `[{"topic":"pdf","direction":"output","spanId":"ad","spanStartNs":"9007199254740993","sourceRevision":"43"}]`
+	const models = `["model-A","model-a","模型_100%"]`
+	_, err = db.Exec("INSERT INTO "+tableName(prefix, "trace_projections")+" VALUES (100,?)", `{"_contentIndexV1":{"mask":65536,"sources":`+topicSources+`,"models":`+models+`}}`)
+	require.NoError(t, err)
 	require.NoError(t, InitializeTraceProjectionSummaries(ctx, db, prefix))
 	ready, err := TraceProjectionSummaryColumnsReady(ctx, db, prefix)
 	require.NoError(t, err)
@@ -193,6 +267,52 @@ func TestOceanBaseProjectionSummaryColumnsBackfillAndUpdates(t *testing.T) {
 	ready, err = TraceProjectionMetricsWindowColumnsReady(ctx, db, prefix)
 	require.NoError(t, err)
 	require.True(t, ready)
+	ready, err = TraceProjectionTopicsReady(ctx, db, prefix)
+	require.NoError(t, err)
+	require.True(t, ready)
+	ready, err = TraceProjectionModelsReady(ctx, db, prefix)
+	require.NoError(t, err)
+	require.True(t, ready)
+	readModels := func(id int) sql.NullString {
+		t.Helper()
+		var stored sql.NullString
+		require.NoError(t, db.QueryRow("SELECT "+TraceProjectionModelsColumn+" FROM "+tableName(prefix, "trace_projections")+" WHERE id=?", id).Scan(&stored))
+		return stored
+	}
+	require.False(t, readModels(1).Valid)
+	require.JSONEq(t, models, readModels(100).String)
+	// A single observation needs no auxiliary model names.
+	_, err = db.Exec("UPDATE "+tableName(prefix, "trace_projections")+" SET row_json=? WHERE id=100", `{"_contentIndexV1":{"mask":65536,"sources":`+topicSources+`,"models":[]}}`)
+	require.NoError(t, err)
+	require.JSONEq(t, "[]", readModels(100).String)
+	// Missing classifications require source inspection. A complete miss and
+	// an unclassifiable source must remain distinct across publisher upgrades.
+	readTopics := func(id int) (sql.NullInt64, sql.NullString) {
+		t.Helper()
+		var mask sql.NullInt64
+		var sources sql.NullString
+		require.NoError(t, db.QueryRow("SELECT "+TraceProjectionTopicsMaskColumn+","+TraceProjectionTopicsSourcesColumn+" FROM "+tableName(prefix, "trace_projections")+" WHERE id=?", id).Scan(&mask, &sources))
+		return mask, sources
+	}
+	mask, sources := readTopics(1)
+	require.False(t, mask.Valid)
+	require.False(t, sources.Valid)
+	mask, sources = readTopics(100)
+	require.Equal(t, sql.NullInt64{Int64: 65536, Valid: true}, mask)
+	require.JSONEq(t, topicSources, sources.String)
+	for _, value := range []int64{0, -1} {
+		_, err = db.Exec("UPDATE "+tableName(prefix, "trace_projections")+" SET row_json=? WHERE id=100", fmt.Sprintf(`{"_contentIndexV1":{"mask":%d,"sources":[]}}`, value))
+		require.NoError(t, err)
+		mask, sources = readTopics(100)
+		require.Equal(t, sql.NullInt64{Int64: value, Valid: true}, mask)
+		require.JSONEq(t, "[]", sources.String)
+		require.False(t, readModels(100).Valid, "an older publisher omitting models cannot prove an exclusion")
+	}
+	_, err = db.Exec("UPDATE " + tableName(prefix, "trace_projections") + " SET row_json='{}' WHERE id=100")
+	require.NoError(t, err)
+	mask, sources = readTopics(100)
+	require.False(t, mask.Valid)
+	require.False(t, sources.Valid)
 	var storedMetrics, storedKeys string
 	require.NoError(t, db.QueryRow("SELECT metrics_json_v1,row_keys_json_v1 FROM "+tableName(prefix, "trace_projections")+" WHERE id=1").Scan(&storedMetrics, &storedKeys))
 	require.JSONEq(t, `{"version":"private"}`, storedMetrics)

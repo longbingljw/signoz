@@ -85,9 +85,8 @@ def _cases(extra):
         case('output-special', 'prepared_summary',
              {'searchType': 'output', 'keyword': 'wide-output-special'}, lambda i: i % 11 == 0,
              cold_sources='positive'),
-        case('any-observation-model-1', 'prepared_summary', {'filters': [
-            condition('attributes.gen_ai.request.model', '=', 'wide-model-1')]}, lambda i: i % 3 == 1,
-             cold_sources='positive'),
+        case('any-observation-model-1', 'read_model', {'filters': [
+            condition('attributes.gen_ai.request.model', '=', 'wide-model-1')]}, lambda i: i % 3 == 1),
         case('content-no-hit', 'prepared_summary',
              {'searchType': 'input', 'keyword': 'WIDE_NEEDLE_NEVER_MATCH'}, lambda i: False,
              cold_sources='positive'),
@@ -118,7 +117,7 @@ def _check(result, query, case, extra):
     assert meta['page'] == page and meta['limit'] == limit, (case['name'], meta)
     assert meta['windowTotalItems'] == 42 + extra, (case['name'], meta)
     assert result['facets'] == _facets(indices), (case['name'], result['facets'], _facets(indices))
-    forbidden = {'spans', 'payload', 'attributes.gen_ai.input.messages', 'attributes.gen_ai.output.messages',
+    forbidden = {'spans', 'payload', '_contentIndexV1', '_observationModelsV1', '_matchedContentSources', 'attributes.gen_ai.input.messages', 'attributes.gen_ai.output.messages',
                  'attributes.gen_ai.tool.call.arguments', 'attributes.gen_ai.tool.call.result'}
     for row in result['data']:
         assert not forbidden.intersection(row), (case['name'], set(row))
@@ -157,7 +156,7 @@ def _source_calls(counts, role='worker'):
 
 def _assert_foreground_summary_only(counts):
     allowed = {'/api/v1/ai-vision/traces/read-model/' + suffix
-               for suffix in ('page', 'list-prepare', 'list-page')}
+               for suffix in ('page', 'list-prepare', 'list-page', 'capabilities')}
     assert all(count >= 0 and path in allowed for path, count in counts['foreground'].items()), counts
 
 
@@ -175,11 +174,11 @@ def run_filter_matrix(*, provider, space, config, params, ready, call, run_backg
     from apps.core.trace_query.types import TraceListQuery, TraceQueryServiceError
 
     assert extra == 2100, 'The filter fixture formulas require 2100 additional Traces'
-    baseline_sha = '9be8608de4fa2a76814ae6a5aa4402926c0548ad'
+    baseline_sha = '19df3f781efa527f6b1daa3fd8a155a7d26c2f45'
     source_path = 'ai-vision/aivision-py-be/apps/core/trace_query/signoz/read_model.py'
     source = subprocess.run(['git', 'show', baseline_sha + ':' + source_path], cwd=Path.cwd(),
                             check=True, capture_output=True, text=True).stdout
-    baseline = ModuleType('apps.core.trace_query.signoz._filter_baseline_9be8608')
+    baseline = ModuleType('apps.core.trace_query.signoz._filter_baseline_19df3f78')
     baseline.__package__ = 'apps.core.trace_query.signoz'
     baseline.__file__ = '<git:' + baseline_sha + ':' + source_path + '>'
     exec(compile(source, baseline.__file__, 'exec'), baseline.__dict__)
@@ -229,20 +228,21 @@ def run_filter_matrix(*, provider, space, config, params, ready, call, run_backg
         if case['cold_sources'] == 'zero':
             assert _source_calls(cold_delta) == 0, ('metadata-only preparation read raw source', case['name'], cold_delta)
         elif case['cold_sources'] == 'positive':
-            # Jumbo IO, missing model values and multi-span model predicates need verification.
+            # Unindexed jumbo IO still needs verification.
             assert 0 < _source_calls(cold_delta) < 100, (case['name'], cold_delta)
         if error:
             publications = cold_delta['worker']['/api/v1/ai-vision/traces/read-model/list-publish']
             assert publications == math.ceil((extra + 43) / 25), (case['name'], cold_delta)
 
-        # The baseline adapter declines typed scenes. Keep the original eight pairs.
-        if case['mode'] == 'read_model' and not case['name'].startswith('restored-scene-'):
+        # Compare all predicates supported by both v25 adapters. The old
+        # adapter delegates any-observation model filters to preparation.
+        if case['mode'] == 'read_model' and case['name'] != 'any-observation-model-1':
             typed_query = TraceListQuery(space, None, query)
             client, actual_config = provider._context(typed_query)
             assert actual_config == config
 
             def adapter(which, capture=False):
-                operation = (lambda: baseline.query_read_model(provider, typed_query)) if which == 'baseline' else (
+                operation = (lambda: baseline.query_read_model(provider, typed_query, bounded_summary=True)) if which == 'baseline' else (
                     lambda: read_model.query_read_model(provider, typed_query, bounded_summary=True))
                 captured = []
                 get = client.get
