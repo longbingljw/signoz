@@ -134,6 +134,45 @@ var traceListMetadataKeys = func() map[string]bool {
 	return result
 }()
 
+// Only one bounded locator per supported topic can accompany a match. Keep
+// payloads, file names, URLs and arbitrary nested fields out of the page cache.
+func validTraceListSources(value any) bool {
+	sources, ok := value.([]any)
+	if !ok || len(sources) == 0 || len(sources) > 11 {
+		return false
+	}
+	seen := make(map[string]bool, len(sources))
+	for _, item := range sources {
+		source, _ := item.(map[string]any)
+		topic, _ := source["topic"].(string)
+		span, _ := source["spanId"].(string)
+		if seen[topic] || len(span) > 16 || !readModelTraceID.MatchString(span) {
+			return false
+		}
+		seen[topic] = true
+		for _, field := range []string{"spanStartNs", "sourceRevision"} {
+			digits, _ := source[field].(string)
+			n, err := strconv.ParseUint(digits, 10, 64)
+			if err != nil || len(digits) > 20 || (field == "sourceRevision" && n == 0) {
+				return false
+			}
+		}
+		switch topic {
+		case "conversation", "mcp", "skill", "memory":
+			if len(source) != 4 {
+				return false
+			}
+		case "image", "audio", "video", "pdf", "markdown", "html", "powerpoint":
+			if len(source) != 5 || (source["direction"] != "input" && source["direction"] != "output") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func validateTraceListPreparedRow(p traceListPreparedRow) error {
 	if !readModelTraceID.MatchString(p.TraceID) || p.SourceRevision < 1 || p.Matches && !p.Eligible {
 		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list row identity or match")
@@ -160,6 +199,12 @@ func validateTraceListPreparedRow(p traceListPreparedRow) error {
 			if strings.HasPrefix(key, "attributes.gen_ai.") && (key == "attributes.gen_ai.input.messages" || key == "attributes.gen_ai.output.messages" || key == "attributes.gen_ai.tool.call.arguments" || key == "attributes.gen_ai.tool.call.result") {
 				if value != nil {
 					return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list full IO")
+				}
+				continue
+			}
+			if key == "_matchedContentSources" {
+				if !p.Matches || !validTraceListSources(value) {
+					return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared content sources")
 				}
 				continue
 			}
@@ -844,6 +889,10 @@ func (h *handler) traceListPreparedAction(r *http.Request, ctx context.Context, 
 // Match the worker's observation gate before selecting any display data.
 // A single-span Trace has only one observation to test for model predicates.
 func traceListProjectionFilters(spec map[string]any) (full, singleSpan, raw bool) {
+	// Content predicates may match a child span even when the root IO is complete.
+	if _, content := spec["_allow_sensitive_media"]; content {
+		return false, false, true
+	}
 	filters, _ := spec["filters"].([]any)
 	for _, item := range filters {
 		filter, _ := item.(map[string]any)

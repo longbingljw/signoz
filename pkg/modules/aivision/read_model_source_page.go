@@ -75,6 +75,7 @@ func decodeSourcePageCursor(raw, org, space, trace string) (sourcePageCursor, er
 func sourcePageSpanJSONSQL() string {
 	fields := []struct{ key, expression string }{
 		{"trace_id", "trace_id"}, {"span_id", "span_id"}, {"parent_span_id", "parent_span_id"},
+		{"source_row_revision", "CAST(trace_span.ORA_ROWSCN AS CHAR)"},
 		{"name", "span_name"}, {"kind", "span_kind"}, {"status_code", "status_code"}, {"status_message", "status_message"},
 		{"start_time_unix_nano", "CAST(start_time_unix_nano AS CHAR)"}, {"end_time_unix_nano", "CAST(end_time_unix_nano AS CHAR)"}, {"duration_nano", "CAST(duration_nano AS CHAR)"},
 		{"service_name", "service_name"}, {"user_id", "user_id"}, {"space_id", "space_id"}, {"agent_product", "agent_product"}, {"session_id", "session_id"},
@@ -153,7 +154,7 @@ func (s *oceanBaseStore) traceSourcePage(ctx context.Context, org, space, trace,
 		cursor.Generation, cursor.Revision = generation, revision
 		// A single exact Trace aggregate determines the reconstruction budget.
 		// It returns only numbers, never LONGTEXT values, to the Go process.
-		err = tx.QueryRowContext(ctx, "SELECT COUNT(*),COALESCE(SUM(OCTET_LENGTH("+sourcePageSpanJSONSQL()+")),0) FROM "+s.tracesTable()+" WHERE "+scope, args...).Scan(&cursor.Count, &cursor.Bytes)
+		err = tx.QueryRowContext(ctx, "SELECT COUNT(*),COALESCE(SUM(OCTET_LENGTH("+sourcePageSpanJSONSQL()+")),0) FROM "+s.tracesTable()+" AS trace_span WHERE "+scope, args...).Scan(&cursor.Count, &cursor.Bytes)
 		if err != nil {
 			return nil, err
 		}
@@ -165,7 +166,7 @@ func (s *oceanBaseStore) traceSourcePage(ctx context.Context, org, space, trace,
 		}
 	}
 	metadataArgs := append(append([]any{}, args...), cursor.Span, sourcePageSpanLimit+1)
-	metadata, err := scanReadModelRows(ctx, tx, "SELECT span_id,OCTET_LENGTH("+sourcePageSpanJSONSQL()+") AS total_bytes FROM "+s.tracesTable()+" WHERE "+scope+" AND BINARY span_id>=BINARY ? ORDER BY BINARY span_id LIMIT ?", metadataArgs...)
+	metadata, err := scanReadModelRows(ctx, tx, "SELECT span_id,OCTET_LENGTH("+sourcePageSpanJSONSQL()+") AS total_bytes FROM "+s.tracesTable()+" AS trace_span WHERE "+scope+" AND BINARY span_id>=BINARY ? ORDER BY BINARY span_id LIMIT ?", metadataArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +222,7 @@ func (s *oceanBaseStore) traceSourcePage(ctx context.Context, org, space, trace,
 		if i == len(fragments)-1 && nextSpan == fragment.SpanID && nextOffset > 0 {
 			size = nextOffset - fragment.Offset
 		}
-		queries = append(queries, "SELECT "+strconv.Itoa(i)+" AS ordinal,span_id,SUBSTRING(CAST("+sourcePageSpanJSONSQL()+" AS BINARY),?,?) AS fragment FROM "+s.tracesTable()+" WHERE "+scope+" AND span_id=? AND BINARY span_id=BINARY ?")
+		queries = append(queries, "SELECT "+strconv.Itoa(i)+" AS ordinal,span_id,SUBSTRING(CAST("+sourcePageSpanJSONSQL()+" AS BINARY),?,?) AS fragment FROM "+s.tracesTable()+" AS trace_span WHERE "+scope+" AND span_id=? AND BINARY span_id=BINARY ?")
 		chunkArgs = append(chunkArgs, fragment.Offset+1, size)
 		chunkArgs = append(chunkArgs, args...)
 		chunkArgs = append(chunkArgs, fragment.SpanID, fragment.SpanID)

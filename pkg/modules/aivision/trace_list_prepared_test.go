@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -785,4 +786,43 @@ func TestPreparedManifestGenerationChangeClearsOldRowsEvenAboveLimit(t *testing.
 	require.Equal(t, "preparing", refreshed.State)
 	require.Zero(t, refreshed.Prepared)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreparedContentSourceIdentityAndBounds(t *testing.T) {
+	req := validPreparedRequest()
+	req.QuerySpec["content_types"] = "pdf,mcp"
+	req.QuerySpec["_allow_sensitive_media"] = false
+	masked, err := traceListQueryID(req)
+	require.NoError(t, err)
+	req.QuerySpec["_allow_sensitive_media"] = true
+	visible, err := traceListQueryID(req)
+	require.NoError(t, err)
+	require.NotEqual(t, masked, visible)
+	_, _, raw := traceListProjectionFilters(req.QuerySpec)
+	require.True(t, raw, "root IO and previews cannot prove child content")
+
+	pdf := map[string]any{"topic": "pdf", "spanId": "ab1", "spanStartNs": "1780000000000123456", "direction": "output", "sourceRevision": "1780000000012345678"}
+	mcp := map[string]any{"topic": "mcp", "spanId": "bc2", "spanStartNs": "1780000000000123456", "sourceRevision": "1780000000012345678"}
+	check := func(value any) error {
+		p := validPreparedRow()
+		row, err := tracePageJSON(string(p.Row))
+		require.NoError(t, err)
+		row["_matchedContentSources"] = value
+		p.Row, err = json.Marshal(row)
+		require.NoError(t, err)
+		return validateTraceListPreparedRow(p)
+	}
+	require.NoError(t, check([]any{pdf, mcp}))
+	for _, invalid := range []any{nil, pdf, []any{}, []any{nil}, []any{pdf, pdf}, make([]any, 12)} {
+		require.Error(t, check(invalid))
+	}
+	for field, value := range map[string]any{"topic": "unknown", "spanId": "invalid", "spanStartNs": "-1", "sourceRevision": true, "direction": "either", "body": "sensitive"} {
+		copy := maps.Clone(pdf)
+		copy[field] = value
+		require.Error(t, check([]any{copy}), field)
+	}
+	delete(pdf, "direction")
+	require.Error(t, check([]any{pdf}))
+	mcp["direction"] = "output"
+	require.Error(t, check([]any{mcp}))
 }
