@@ -194,7 +194,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		}
 		// This describes the server protocol, independently of database health
 		// or optional schema readiness. Actual readers retain their own gates.
-		writeJSON(w, http.StatusOK, map[string]any{"supported": true, "contract": "native-trace-performance-capabilities-v1", "content_projection": "native-trace-content-v1", "operation_facts": true, "source_pages": true, "prepared_list": true})
+		writeJSON(w, http.StatusOK, map[string]any{"supported": true, "contract": "native-trace-performance-capabilities-v1", "content_projection": "native-trace-content-v1", "operation_facts": true, "source_pages": true, "prepared_list": true, "prepared_content_sources": true})
 		return
 	}
 	if reason := h.backend.readModelUnavailable(); reason != "" {
@@ -555,7 +555,7 @@ func (s *oceanBaseStore) traceSourceSnapshot(ctx context.Context, org, space, tr
 	}
 	rows := []map[string]any{}
 	wireBytes := 0
-	err = scanReadModelRowsEach(ctx, tx, "SELECT "+nativeSpanProjection+" FROM "+s.tracesTable()+" WHERE org_id=? AND space_id=? AND trace_id=? ORDER BY timestamp,span_id", []any{org, space, trace}, func(row map[string]any) error {
+	err = scanReadModelRowsEach(ctx, tx, "SELECT "+nativeSpanProjection+", "+nativeSpanRevision+" FROM "+s.tracesTable()+" AS trace_span WHERE org_id=? AND space_id=? AND trace_id=? ORDER BY timestamp,span_id", []any{org, space, trace}, func(row map[string]any) error {
 		if err := decodeWindowSpan(row); err != nil {
 			return tracePageUnsupported{"source_json_invalid"}
 		}

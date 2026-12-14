@@ -377,6 +377,11 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 		args = append(args, args...)
 		where = "1=1"
 		projection += ", preview_count, source_row_revision"
+	} else {
+		// An exact content search derives its locator from this detail. The
+		// drawer must be able to reject it after an in-place Span update.
+		source += " AS trace_span"
+		projection += ", " + nativeSpanRevision
 	}
 	query := `SELECT ` + projection + `
 	FROM ` + source + ` WHERE ` + where + ` ORDER BY timestamp ASC`

@@ -145,7 +145,7 @@ func (s *oceanBaseStore) snapshotTraceBatch(ctx context.Context, org, space stri
 		for _, id := range eligible {
 			rawArgs = append(rawArgs, id)
 		}
-		err = scanReadModelRowsEach(ctx, tx, "SELECT "+nativeSpanProjection+" FROM "+s.tracesTable()+" WHERE "+rawScope+" ORDER BY BINARY trace_id,timestamp,BINARY span_id", rawArgs, func(row map[string]any) error {
+		err = scanReadModelRowsEach(ctx, tx, "SELECT "+nativeSpanProjection+", "+nativeSpanRevision+" FROM "+s.tracesTable()+" AS trace_span WHERE "+rawScope+" ORDER BY BINARY trace_id,timestamp,BINARY span_id", rawArgs, func(row map[string]any) error {
 			id, ok := row["trace_id"].(string)
 			source := sources[id]
 			if !ok || source == nil || source.reason != "" && source.reason != "source_json_invalid" {
