@@ -197,6 +197,20 @@ func TestOceanBaseNativeTracePage(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, outline.FullPreviewAvailable)
 		require.Len(t, outline.Spans, 4)
+		// Exact content searches and a later outline must agree on row identity,
+		// including when an upsert preserves the Span ID and timestamp.
+		params.TraceOutline = false
+		detail, err := store.getTraceDetail(ctx, fixture.org, root.traceID, params)
+		require.NoError(t, err)
+		require.Len(t, detail.Spans, len(outline.Spans))
+		revisions := map[string]any{}
+		for _, span := range detail.Spans {
+			require.NotEmpty(t, span["source_row_revision"])
+			revisions[span["span_id"].(string)] = span["source_row_revision"]
+		}
+		for _, span := range outline.Spans {
+			require.Equal(t, revisions[span["span_id"].(string)], span["source_row_revision"])
+		}
 		attrs := map[string]map[string]any{}
 		for _, span := range outline.Spans {
 			require.NotContains(t, span, "payload")
