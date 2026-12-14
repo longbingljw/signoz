@@ -135,6 +135,82 @@ func TestOceanBaseTraceReadModel(t *testing.T) {
 			}
 		}
 	})
+	t.Run("facet values preserve whitespace under binary grouping", func(t *testing.T) {
+		set := func(env, scene string) {
+			_, err := db.Exec("UPDATE "+store.readModelTable("trace_projections")+" SET environment=?,scene_values_json=? WHERE org_id=? AND space_id=? AND trace_id=?", env, scene, org, "scope", fmt.Sprintf("%032x", 3))
+			require.NoError(t, err)
+		}
+		set("Prod ", `[" ","eval"]`)
+		defer set("Prod", `["dev","eval"]`)
+		result, err := store.readModelPage(ctx, org, params)
+		require.NoError(t, err)
+		facets := result.(map[string]any)["facets"].(nativeFacets)
+		require.Equal(t, []nativeFacetValue{{Value: "Prod", Count: 1}, {Value: "Prod ", Count: 1}, {Value: "prod", Count: 1}}, facets["env"])
+		require.Contains(t, facets["scene"], nativeFacetValue{Value: " ", Count: 1})
+	})
+	t.Run("topic proof is optional and backfills without invalidating ordinary lists", func(t *testing.T) {
+		topics, err := parseTopicFilter("any:output:pdf")
+		require.NoError(t, err)
+		selected := params
+		selected.MetadataOnly = true
+		selected.Topics = topics
+		query := func(p nativeListParams) map[string]any {
+			result, err := store.readModelPage(ctx, org, p)
+			require.NoError(t, err)
+			return result.(map[string]any)
+		}
+		dirty := func() []map[string]any {
+			result, err := store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, "", "", false, true)
+			require.NoError(t, err)
+			return result.(map[string]any)["data"].([]map[string]any)
+		}
+		require.Len(t, dirty(), 3)
+		require.False(t, query(selected)["supported"].(bool))
+		update := func(i int, raw string) {
+			_, err := db.Exec("UPDATE "+store.readModelTable("trace_projections")+" SET row_json=JSON_SET(row_json,'$._contentIndexV1',JSON_EXTRACT(?, '$')) WHERE org_id=? AND space_id=? AND trace_id=?", raw, org, "scope", fmt.Sprintf("%032x", i))
+			require.NoError(t, err)
+		}
+		update(1, `{"mask":2097280,"models":["display","child"],"sources":[{"topic":"pdf","spanId":"ab","direction":"output","spanStartNs":"1700000000000000017","sourceRevision":"81"}]}`)
+		update(2, `{"mask":0,"models":[],"sources":[]}`)
+		update(3, `{"mask":-1,"sources":[]}`)
+		require.Empty(t, dirty())
+		require.False(t, query(selected)["supported"].(bool))
+		ordinary := query(params)
+		require.Equal(t, true, ordinary["supported"])
+		for _, row := range ordinary["data"].([]map[string]any) {
+			require.NotContains(t, row, "_contentIndexV1")
+		}
+		model := selected
+		model.Topics = nil
+		model.ObservationModel = "child"
+		require.False(t, query(model)["supported"].(bool))
+		update(3, `{"mask":0,"models":[],"sources":[]}`)
+		modelResult := query(model)
+		require.Equal(t, true, modelResult["supported"], "%v", modelResult)
+		require.Equal(t, 1, modelResult["meta"].(map[string]any)["totalItems"])
+		require.Equal(t, []string{"display", "child"}, modelResult["data"].([]map[string]any)[0]["_observationModelsV1"])
+		model.ObservationModel = "Child"
+		require.Empty(t, query(model)["data"])
+		model.ObservationModel = "child"
+		model.Topics = topics
+		require.Len(t, query(model)["data"], 1)
+		result := query(selected)
+		require.Equal(t, true, result["supported"], "%v", result)
+		meta := result["meta"].(map[string]any)
+		require.Equal(t, 1, meta["totalItems"])
+		require.Equal(t, 3, meta["windowTotalItems"])
+		require.Equal(t, topics.wire, meta["topicFilterV1"])
+		rows := result["data"].([]map[string]any)
+		require.Len(t, rows, 1)
+		require.Len(t, rows[0]["_matchedContentSources"], 1)
+		selected.Topics, err = parseTopicFilter("all:input:pdf")
+		require.NoError(t, err)
+		result = query(selected)
+		require.Equal(t, true, result["supported"])
+		require.Empty(t, result["data"])
+		_, err = db.Exec("UPDATE "+store.readModelTable("trace_projections")+" SET row_json=JSON_REMOVE(row_json,'$._contentIndexV1') WHERE org_id=? AND space_id=?", org, "scope")
+		require.NoError(t, err)
+	})
 	// A new optional metrics supplement must not invalidate ready list rows.
 	legacyDirty, err := store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, "", "", false)
 	require.NoError(t, err)

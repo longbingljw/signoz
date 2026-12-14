@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -117,6 +118,18 @@ func validateTraceProjection(p traceProjection) error {
 		return fmt.Errorf("invalid projection preview root")
 	}
 
+	if topics, present := row["_contentIndexV1"]; present {
+		if err := validateTopicIndex(topics); err != nil {
+			return err
+		}
+		// A single-Span equality can compare the typed model directly only
+		// when it is equivalent to the complete observation set.
+		if models, ok := topics.(map[string]any)["models"].([]any); ok && p.NodeCount == 1 {
+			if len(models) > 1 || len(models) == 0 && p.Model != "" || len(models) == 1 && models[0] != p.Model {
+				return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid single-Span model projection")
+			}
+		}
+	}
 	if _, ok := row["spans"]; ok {
 		return fmt.Errorf("invalid projection: spans are not a canonical row")
 	}
@@ -194,7 +207,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		}
 		// This describes the server protocol, independently of database health
 		// or optional schema readiness. Actual readers retain their own gates.
-		writeJSON(w, http.StatusOK, map[string]any{"supported": true, "contract": "native-trace-performance-capabilities-v1", "content_projection": "native-trace-content-v1", "operation_facts": true, "source_pages": true, "prepared_list": true, "prepared_content_sources": true})
+		writeJSON(w, http.StatusOK, map[string]any{"supported": true, "contract": "native-trace-performance-capabilities-v1", "content_projection": "native-trace-content-v1", "operation_facts": true, "source_pages": true, "prepared_list": true, "prepared_content_sources": true, "trace_topics_v1": true, "trace_models_v1": true})
 		return
 	}
 	if reason := h.backend.readModelUnavailable(); reason != "" {
@@ -398,11 +411,16 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			requirePricing := len(requiredPricing) > 0
-			result, err = h.backend.dirtyTraceSources(ctx, org, space, projectionContext, after, limit, requiredSupplement, requiredStatistics, requirePricing)
+			topics, requested := r.URL.Query()["required_topics"]
+			if requested && (len(topics) != 1 || topics[0] != "v1") {
+				err = errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid required_topics version")
+				break
+			}
+			result, err = h.backend.dirtyTraceSources(ctx, org, space, projectionContext, after, limit, requiredSupplement, requiredStatistics, requirePricing, requested)
 		}
 	case "page":
 		allowed := map[string]bool{}
-		for _, key := range []string{"from", "to", "space_id", "agent_uuid", "agent_product", "user", "page", "limit", "orderBy", "order_by", "filters", "keyword", "searchType", "search_type", "input_keyword", "tags", "env", "scene", "username", "trace_id", "projection_context", "metadata_only", "token_nulls_last"} {
+		for _, key := range []string{"from", "to", "space_id", "agent_uuid", "agent_product", "user", "page", "limit", "orderBy", "order_by", "filters", "keyword", "searchType", "search_type", "input_keyword", "tags", "env", "scene", "username", "trace_id", "projection_context", "metadata_only", "token_nulls_last", "topic_filter_v1", "model_filter_v1"} {
 			allowed[key] = true
 		}
 		for key := range r.URL.Query() {
@@ -420,6 +438,23 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 					err = fmt.Errorf("metadata_only must be true or false")
 				} else {
 					p.MetadataOnly = values[0] == "true"
+				}
+			}
+			if values, present := q["model_filter_v1"]; present {
+				if len(values) != 1 || values[0] == "" || len(values[0]) > 255 || !p.MetadataOnly || p.To-p.From > 31*24*60*60*1000 {
+					writeJSON(w, 200, readModelUnsupported("invalid_model_filter"))
+					return
+				}
+				p.ObservationModel = values[0]
+			}
+			if values, present := q["topic_filter_v1"]; present {
+				if len(values) != 1 || !p.MetadataOnly || p.To-p.From > 31*24*60*60*1000 {
+					writeJSON(w, 200, readModelUnsupported("invalid_topic_filter"))
+					return
+				}
+				p.Topics, err = parseTopicFilter(values[0])
+				if err != nil {
+					break
 				}
 			}
 			if values, present := q["token_nulls_last"]; present {
@@ -587,7 +622,7 @@ func (s *oceanBaseStore) traceSourceSnapshot(ctx context.Context, org, space, tr
 	}
 	return map[string]any{"supported": true, "source_user_id": sourceUser, "source_agent_product": sourceProduct, "scope_valid": scopeValid, "contract": "native-trace-source-v1", "trace_id": trace, "source_revision": revision, "maintenance_generation": generation, "span_count": count, "min_timestamp": strconv.FormatInt(min, 10), "max_timestamp": strconv.FormatInt(max, 10), "complete": true, "spans": rows}, nil
 }
-func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, projectionContext, after string, limit int, requiredSupplement, requiredStatistics string, requirePricing bool) (any, error) {
+func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, projectionContext, after string, limit int, requiredSupplement, requiredStatistics string, requirePricing bool, requireTopics ...bool) (any, error) {
 	if requiredSupplement != "" && requiredSupplement != traceMetricsSupplementVersion {
 		return nil, fmt.Errorf("invalid required_supplement version")
 	}
@@ -635,6 +670,16 @@ func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, proj
 		query += " OR BINARY COALESCE(p.metrics_version_v1,'')<>BINARY ?"
 		args = append(args, requiredSupplement)
 	}
+	topicsReady := false
+	if len(requireTopics) > 0 && requireTopics[0] {
+		topicsReady, err = ingest.TraceProjectionTopicsReady(ctx, tx, s.cfg.TablePrefix)
+		if err != nil {
+			return nil, err
+		}
+		if topicsReady {
+			query += " OR p." + ingest.TraceProjectionTopicsMaskColumn + " IS NULL"
+		}
+	}
 	if requirePricing {
 		// A present JSON null is a deliberate precision/size decline. It must
 		// not put a source back in the projector's dirty queue on every sweep.
@@ -668,6 +713,9 @@ func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, proj
 	result := map[string]any{"supported": true, "data": rows, "has_more": hasMore, "next_cursor": cursor}
 	if requiredSupplement != "" {
 		result["required_supplement"] = requiredSupplement
+	}
+	if topicsReady {
+		result["required_topics"] = "v1"
 	}
 	if statisticsReady {
 		result["required_statistics"] = traceStatisticsVersion
@@ -949,6 +997,18 @@ func readModelWhere(org string, p nativeListParams) (string, []any, error) {
 			args = append(args, value)
 		}
 	}
+	if p.ObservationModel != "" {
+		// The displayed model is only the first non-null value. The predicate
+		// must include child Spans as well, within the same source revision.
+		encoded, _ := json.Marshal(p.ObservationModel)
+		where = append(where, "(CASE WHEN p.node_count=1 THEN BINARY p.model=BINARY ? ELSE JSON_CONTAINS(p."+ingest.TraceProjectionModelsColumn+",?) END)")
+		args = append(args, p.ObservationModel, string(encoded))
+	}
+	if p.Topics != nil {
+		clause, bindings := p.Topics.predicate()
+		where = append(where, clause)
+		args = append(args, bindings...)
+	}
 	equal("agent_product", p.AgentProduct)
 	equal("user_id", p.User)
 	equal("environment", p.Env)
@@ -1116,7 +1176,9 @@ func readModelOrder(order string, tokenNullsLast bool) (string, error) {
 // readModelWindowParams preserves authorization and the frozen source window,
 // while removing business predicates for the independent facets total contract.
 func readModelWindowParams(p nativeListParams) (nativeListParams, bool) {
-	filtered := p.Keyword != "" || p.InputKeyword != "" || len(p.Tags) > 0 || p.Env != "" || p.Scene != "" || p.Username != "" || len(p.Filters) > 0 || p.TraceID != "" || len(p.TraceIDs) > 0 || p.SessionID != "" || len(p.SessionIDs) > 0
+	filtered := p.ObservationModel != "" || p.Topics != nil || p.Keyword != "" || p.InputKeyword != "" || len(p.Tags) > 0 || p.Env != "" || p.Scene != "" || p.Username != "" || len(p.Filters) > 0 || p.TraceID != "" || len(p.TraceIDs) > 0 || p.SessionID != "" || len(p.SessionIDs) > 0
+	p.ObservationModel = ""
+	p.Topics = nil
 	p.Keyword = ""
 	p.InputKeyword = ""
 	p.SearchType = ""
@@ -1162,6 +1224,22 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 	} else if !ready {
 		return readModelUnsupported("projection_summary_columns_unavailable"), nil
 	}
+	if p.Topics != nil {
+		ready, err := ingest.TraceProjectionTopicsReady(ctx, tx, s.cfg.TablePrefix)
+		if err != nil {
+			return nil, err
+		}
+		if !ready {
+			return readModelUnsupported("topic_columns_unavailable"), nil
+		}
+	}
+	if p.ObservationModel != "" {
+		if ready, err := ingest.TraceProjectionModelsReady(ctx, tx, s.cfg.TablePrefix); err != nil {
+			return nil, err
+		} else if !ready {
+			return readModelUnsupported("model_column_unavailable"), nil
+		}
+	}
 	usesTokens := p.TokenNullsLast
 	for _, filter := range p.Filters {
 		usesTokens = usesTokens || filter.Field == "total_tokens" || filter.Field == "attributes.gen_ai.usage.total_tokens"
@@ -1191,9 +1269,27 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 	if err != nil {
 		return nil, err
 	}
-	coverageSQL := `SELECT COALESCE(SUM(CASE WHEN s.scope_valid=FALSE OR s.dirty=TRUE OR p.trace_id IS NULL OR p.source_revision<>s.source_revision OR p.semantics_version<>1 OR p.projection_context<>? THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN s.min_timestamp<? OR s.max_timestamp>=? THEN 1 ELSE 0 END),0),` + projectionIncompleteContentSQL(requireContent, generatedContent) + ` FROM ` + sources + ` s LEFT JOIN ` + projections + ` p ON p.org_id=s.org_id AND p.space_id=s.space_id AND p.trace_id=s.trace_id WHERE s.org_id=? AND s.space_id=? AND ((s.min_timestamp<? AND s.max_timestamp>=?) OR (p.period>=? AND p.period<?))`
+	// Only a complete projection can prove a negative. Keep this check in
+	// the same snapshot and before any user predicate, count or pagination.
+	countCandidates, missingProof := "", ""
+	var missing []string
+	if p.Topics != nil {
+		missing = append(missing, "p."+ingest.TraceProjectionTopicsMaskColumn+" IS NULL", "p."+ingest.TraceProjectionTopicsMaskColumn+"<0")
+	}
+	if p.ObservationModel != "" {
+		missing = append(missing, "p."+ingest.TraceProjectionModelsColumn+" IS NULL")
+	}
+	if len(missing) > 0 {
+		countCandidates = "COUNT(*),"
+		missingProof = " OR (BINARY p.agent_uuid=BINARY ? AND (" + strings.Join(missing, " OR ") + "))"
+	}
+	coverageSQL := "SELECT " + countCandidates + `COALESCE(SUM(CASE WHEN s.scope_valid=FALSE OR s.dirty=TRUE OR p.trace_id IS NULL OR p.source_revision<>s.source_revision OR p.semantics_version<>1 OR p.projection_context<>?` + missingProof + ` THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN s.min_timestamp<? OR s.max_timestamp>=? THEN 1 ELSE 0 END),0),` + projectionIncompleteContentSQL(requireContent, generatedContent) + ` FROM ` + sources + ` s LEFT JOIN ` + projections + ` p ON p.org_id=s.org_id AND p.space_id=s.space_id AND p.trace_id=s.trace_id WHERE s.org_id=? AND s.space_id=? AND ((s.min_timestamp<? AND s.max_timestamp>=?) OR (p.period>=? AND p.period<?))`
 	from, to := p.From*1000000, p.To*1000000
-	coverageArgs := []any{p.ProjectionContext, from, to}
+	coverageArgs := []any{p.ProjectionContext}
+	if missingProof != "" {
+		coverageArgs = append(coverageArgs, p.AgentUUID)
+	}
+	coverageArgs = append(coverageArgs, from, to)
 	if requireContent {
 		coverageArgs = append(coverageArgs, p.AgentUUID)
 	}
@@ -1221,8 +1317,16 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 		coverageArgs = append(coverageArgs, currentArgs...)
 		coverageArgs = append(coverageArgs, priorArgs...)
 	}
-	if err := tx.QueryRowContext(ctx, coverageSQL, coverageArgs...).Scan(&stale, &boundary, &incompleteContent); err != nil {
+	var candidates int64
+	scan := []any{&stale, &boundary, &incompleteContent}
+	if missingProof != "" {
+		scan = append([]any{&candidates}, scan...)
+	}
+	if err := tx.QueryRowContext(ctx, coverageSQL, coverageArgs...).Scan(scan...); err != nil {
 		return nil, err
+	}
+	if candidates > traceListPreparedCandidateLimit {
+		return readModelUnsupported("candidate_limit"), nil
 	}
 	if boundary > 0 {
 		return readModelUnsupported("boundary_crossing_trace"), nil
@@ -1254,9 +1358,18 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 	// were published. Only parse content in SQL when this cheap bound is too
 	// large; keep the same page and snapshot for sizing and fetching.
 	rowSQL := readModelStoredRowJSONSQL(p.MetadataOnly)
+	extraSize, extraColumns := "", ""
+	if p.Topics != nil {
+		extraSize = "+OCTET_LENGTH(p." + ingest.TraceProjectionTopicsSourcesColumn + ")"
+		extraColumns = ",p." + ingest.TraceProjectionTopicsSourcesColumn + ",p." + ingest.TraceProjectionTopicsMaskColumn
+	}
+	if p.ObservationModel != "" {
+		extraSize += "+OCTET_LENGTH(p." + ingest.TraceProjectionModelsColumn + ")"
+		extraColumns += ",p." + ingest.TraceProjectionModelsColumn
+	}
 	pageBytes := func(row string) (int64, error) {
 		var size int64
-		query := "SELECT COALESCE(SUM(selected_bytes),0) FROM (SELECT OCTET_LENGTH(" + row + ")+OCTET_LENGTH(p.preview_json)+100 AS selected_bytes FROM " + projections + " p WHERE " + where + " ORDER BY " + order + " LIMIT ? OFFSET ?) selected_page"
+		query := "SELECT COALESCE(SUM(selected_bytes),0) FROM (SELECT OCTET_LENGTH(" + row + ")+OCTET_LENGTH(p.preview_json)+100" + extraSize + " AS selected_bytes FROM " + projections + " p WHERE " + where + " ORDER BY " + order + " LIMIT ? OFFSET ?) selected_page"
 		err := tx.QueryRowContext(ctx, query, listArgs...).Scan(&size)
 		return size, err
 	}
@@ -1274,7 +1387,7 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 	if selectedBytes < 0 || selectedBytes > projectionBatchPayloadLimit {
 		return readModelUnsupported("projection_page_payload_limit"), nil
 	}
-	rows, err := scanReadModelRows(ctx, tx, "SELECT "+rowSQL+" AS row_json,p.preview_json,p.source_revision FROM "+projections+" p WHERE "+where+" ORDER BY "+order+" LIMIT ? OFFSET ?", listArgs...)
+	rows, err := scanReadModelRows(ctx, tx, "SELECT "+rowSQL+" AS row_json,p.preview_json,p.source_revision"+extraColumns+" FROM "+projections+" p WHERE "+where+" ORDER BY "+order+" LIMIT ? OFFSET ?", listArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -1283,6 +1396,23 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 		canonical, err := tracePageJSON(row["row_json"])
 		if err != nil {
 			return readModelUnsupported("projection_row_invalid"), nil
+		}
+		delete(canonical, "_contentIndexV1")
+		if p.ObservationModel != "" {
+			raw, _ := row[ingest.TraceProjectionModelsColumn].(string)
+			names, ok := decodeObservationModels(raw)
+			if !ok || !slices.Contains(names, p.ObservationModel) {
+				return readModelUnsupported("model_evidence_incomplete"), nil
+			}
+			canonical["_observationModelsV1"] = names
+		}
+		if p.Topics != nil {
+			mask, err := asInt64(row[ingest.TraceProjectionTopicsMaskColumn])
+			sources, ok := p.Topics.matchedSources(row[ingest.TraceProjectionTopicsSourcesColumn], mask)
+			if err != nil || !ok {
+				return readModelUnsupported("topic_sources_incomplete"), nil
+			}
+			canonical["_matchedContentSources"] = sources
 		}
 		if !p.MetadataOnly {
 			delete(canonical, "_pricingInventoryV1")
@@ -1300,9 +1430,11 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 		key, column string
 		array       bool
 	}{{"env", "environment", false}, {"username", "username", false}, {"scene", "scene_values_json", true}, {"tags", "tags_json", true}} {
-		query := "SELECT p." + f.column + " AS value,COUNT(*) AS count FROM " + projections + " p WHERE " + where + " AND p." + f.column + "<>'' GROUP BY p." + f.column + " ORDER BY BINARY value LIMIT 500"
+		// Prepared facets distinguish trailing whitespace. A collation can
+		// fold it even on a case-sensitive column, including a space and "".
+		query := "SELECT p." + f.column + " AS value,COUNT(*) AS count FROM " + projections + " p WHERE " + where + " AND OCTET_LENGTH(p." + f.column + ")>0 GROUP BY BINARY p." + f.column + ",p." + f.column + " ORDER BY BINARY value LIMIT 500"
 		if f.array {
-			query = "SELECT j.value,COUNT(DISTINCT p.trace_id) AS count FROM " + projections + " p,JSON_TABLE(p." + f.column + ", '$[*]' COLUMNS (value VARCHAR(1024) PATH '$')) j WHERE " + where + " AND j.value<>'' GROUP BY BINARY j.value,j.value ORDER BY BINARY j.value LIMIT 500"
+			query = "SELECT j.value,COUNT(DISTINCT p.trace_id) AS count FROM " + projections + " p,JSON_TABLE(p." + f.column + ", '$[*]' COLUMNS (value VARCHAR(1024) PATH '$')) j WHERE " + where + " AND OCTET_LENGTH(j.value)>0 GROUP BY BINARY j.value,j.value ORDER BY BINARY j.value LIMIT 500"
 		}
 		values, err := scanReadModelRows(ctx, tx, query, args...)
 		if err != nil {
@@ -1324,6 +1456,12 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 	}
 	meta := map[string]any{"contract": traceReadModelContract, "queryMode": "read_model", "queryContract": traceReadModelContract, "environmentSemantics": "root-span-resource-v1", "userIdentitySemantics": "trace-sdk-user-id-v1", "complete": true, "projection_context": p.ProjectionContext, "from": p.From, "to": p.To, "space_id": p.SpaceID, "agent_product": p.AgentProduct, "user": p.User, "agent_uuid": p.AgentUUID, "page": p.Page, "limit": p.Limit, "totalItems": total, "windowTotalItems": windowTotal, "totalPages": (total + p.Limit - 1) / p.Limit}
 	meta["contentCoverageStrategy"] = contentStrategy
+	if p.ObservationModel != "" {
+		meta["modelFilterV1"] = p.ObservationModel
+	}
+	if p.Topics != nil {
+		meta["topicFilterV1"] = p.Topics.wire
+	}
 	if p.TokenNullsLast {
 		meta["tokenNullsLast"] = true
 	}

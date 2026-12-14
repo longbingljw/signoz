@@ -266,6 +266,7 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 			if e != nil || row["trace_id"] != id {
 				return fmt.Errorf("invalid canonical recovery row")
 			}
+			delete(row, "_contentIndexV1")
 			if metricsOnly {
 				if storedMetrics {
 					row, e = traceMetricsWindowStoredRow(row, record)

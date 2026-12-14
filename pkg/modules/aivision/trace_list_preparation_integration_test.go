@@ -278,7 +278,8 @@ func TestOceanBasePreparedTraceList(t *testing.T) {
 		if r.Header.Get("SIGNOZ-API-KEY") == "foreground" {
 			lock.Lock()
 			foreground[r.URL.Path]++
-			allowed := strings.HasSuffix(r.URL.Path, "/read-model/page") || strings.HasSuffix(r.URL.Path, "/list-prepare") || strings.HasSuffix(r.URL.Path, "/list-page")
+			allowed := strings.HasSuffix(r.URL.Path, "/read-model/page") || strings.HasSuffix(r.URL.Path, "/list-prepare") || strings.HasSuffix(r.URL.Path, "/list-page") ||
+				strings.HasSuffix(r.URL.Path, "/read-model/capabilities")
 			if !allowed || strings.HasSuffix(r.URL.Path, "/read-model/page") && r.URL.Query().Get("metadata_only") != "true" {
 				forbidden = append(forbidden, r.URL.Path)
 			}

@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
@@ -24,9 +25,9 @@ import (
 
 const traceListPreparedContract = "native-trace-list-prepared-v1"
 
-// Invalidate prepared exclusions made before scoped queries required a known
-// Agent identity. The wire contract and reusable Trace projections are unchanged.
-const traceListPreparedSemantics = "scoped-agent-v2"
+// Invalidate prepared results that trusted a historical payload's scope
+// without comparing it to the projection's typed Agent and space columns.
+const traceListPreparedSemantics = "scoped-agent-v3"
 const traceListPreparedRowLimit = 64 << 10
 const traceListPreparedCacheLimit = 256 << 20
 const traceListPreparedCandidateLimit = 50000
@@ -42,6 +43,10 @@ type traceListPrepareRequest struct {
 	To                int64          `json:"to"`
 	ProjectionContext string         `json:"projection_context"`
 	QuerySpec         map[string]any `json:"query_spec"`
+
+	// Pagination is a response preference. It never enters the job identity
+	// or the stored request, which are shared across pages and facet reads.
+	page, limit int
 }
 type traceListPreparedRow struct {
 	TraceID        string              `json:"trace_id"`
@@ -305,6 +310,16 @@ func (s *oceanBaseStore) traceListSourcesCurrent(ctx context.Context, tx *sql.Tx
 	}
 	return changed == 0, nil
 }
+
+func (s *oceanBaseStore) traceListCovered(ctx context.Context, tx *sql.Tx, org, space string) (bool, error) {
+	var covered bool
+	err := tx.QueryRowContext(ctx, "SELECT complete FROM "+s.readModelTable("trace_projection_coverage")+" WHERE org_id=? AND space_id=?", org, space).Scan(&covered)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return covered, err
+}
+
 func (s *oceanBaseStore) traceListPrepare(ctx context.Context, org string, p traceListPrepareRequest) (any, error) {
 	if err := validateTraceListPrepare(p); err != nil {
 		return nil, err
@@ -315,6 +330,17 @@ func (s *oceanBaseStore) traceListPrepare(ctx context.Context, org string, p tra
 		}
 	}
 	id, _ := traceListQueryID(p)
+	if p.page != 0 {
+		// A ready page proves both scope and freshness in its read snapshot.
+		// Misses and stale jobs still enter the normal admission/repair path.
+		page, err := s.traceListPage(ctx, org, p.SpaceID, id, p.page, p.limit)
+		if err != nil {
+			return nil, err
+		}
+		if result, ok := page.(map[string]any); ok && result["data"] != nil {
+			return result, nil
+		}
+	}
 	j := traceListJob{Request: p, State: "preparing"}
 	tx, err := s.beginReadModel(ctx, false)
 	if err != nil {
@@ -329,9 +355,8 @@ func (s *oceanBaseStore) traceListPrepare(ctx context.Context, org string, p tra
 		return traceListFailure(id, j, 3035, "projection_maintenance_unavailable"), nil
 	}
 	j.Generation = generation
-	var covered bool
-	err = tx.QueryRowContext(ctx, "SELECT complete FROM "+s.readModelTable("trace_projection_coverage")+" WHERE org_id=? AND space_id=?", org, p.SpaceID).Scan(&covered)
-	if err == sql.ErrNoRows || err == nil && !covered {
+	covered, err := s.traceListCovered(ctx, tx, org, p.SpaceID)
+	if err == nil && !covered {
 		j.Reason = "historical_coverage_incomplete"
 		return traceListEnvelope(id, j), nil
 	}
@@ -748,11 +773,21 @@ func (s *oceanBaseStore) traceListPage(ctx context.Context, org, space, id strin
 		j.Reason = "source_revision_changed"
 		return traceListEnvelope(id, j), nil
 	}
+	covered, err := s.traceListCovered(ctx, tx, org, space)
+	if err != nil {
+		return nil, err
+	}
+	if !covered {
+		j.State = "preparing"
+		j.Reason = "historical_coverage_incomplete"
+		return traceListEnvelope(id, j), nil
+	}
 	table := s.readModelTable("trace_list_rows")
 	scope := "org_id=? AND space_id=? AND query_id=?"
 	args := []any{org, space, id}
 	var total, windowTotal, prepared int
-	if err = tx.QueryRowContext(ctx, "SELECT COALESCE(SUM(matches_query),0),COALESCE(SUM(eligible),0),COALESCE(SUM(prepared),0) FROM "+table+" WHERE "+scope, args...).Scan(&total, &windowTotal, &prepared); err != nil {
+	var facetBytes int64
+	if err = tx.QueryRowContext(ctx, "SELECT COALESCE(SUM(matches_query),0),COALESCE(SUM(eligible),0),COALESCE(SUM(prepared),0),COALESCE(SUM(OCTET_LENGTH(facets_json)),0) FROM "+table+" WHERE "+scope, args...).Scan(&total, &windowTotal, &prepared, &facetBytes); err != nil {
 		return nil, err
 	}
 	if prepared != j.Total {
@@ -772,23 +807,12 @@ func (s *oceanBaseStore) traceListPage(ctx context.Context, org, space, id strin
 		value["sourceRevision"] = row["source_revision"]
 		data = append(data, value)
 	}
-	facets := nativeFacets{"env": {}, "scene": {}, "username": {}, "tags": {}}
-	for _, key := range []string{"env", "scene", "username", "tags"} {
-		query := "SELECT j.value,COUNT(*) AS count FROM " + table + " r,JSON_TABLE(r.facets_json, '$." + key + "[*]' COLUMNS (value VARCHAR(1024) PATH '$')) j WHERE r.org_id=? AND r.space_id=? AND r.query_id=? AND r.matches_query=TRUE GROUP BY BINARY j.value,j.value ORDER BY BINARY j.value LIMIT 500"
-		values, err := scanReadModelRows(ctx, tx, query, args...)
-		if err != nil {
-			return nil, err
-		}
-		if len(values) >= 500 {
-			return traceListFailure(id, j, 3036, "facet_cardinality_exceeded"), nil
-		}
-		for _, v := range values {
-			count, err := asInt64(v["count"])
-			if err != nil {
-				return nil, err
-			}
-			facets[key] = append(facets[key], nativeFacetValue{Value: v["value"], Count: int(count)})
-		}
+	facets, err := traceListPageFacets(ctx, tx, table, args, total, facetBytes)
+	if err == errPreparedFacetLimit {
+		return traceListFailure(id, j, 3036, "facet_cardinality_exceeded"), nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
@@ -822,6 +846,75 @@ func (s *oceanBaseStore) traceListPage(ctx context.Context, org, space, id strin
 	}
 	return result, nil
 }
+
+var errPreparedFacetLimit = errors.NewInvalidInputf(errors.CodeInvalidInput, "prepared facet cardinality exceeded")
+
+// Count each dimension once per matching Trace. Publication rejects duplicate
+// facet values. The read snapshot fixes both the row count and exact byte sum.
+func traceListPageFacets(ctx context.Context, tx *sql.Tx, table string, args []any, matches int, facetBytes int64) (nativeFacets, error) {
+	facets := nativeFacets{"env": {}, "scene": {}, "username": {}, "tags": {}}
+	if matches <= 1024 && facetBytes <= 512<<10 {
+		// A single cursor over compact metadata avoids four JSON_TABLE scans.
+		// Keep larger jobs inside SQL to cap the database-to-service transfer.
+		rows, err := tx.QueryContext(ctx, "SELECT facets_json FROM "+table+" WHERE org_id=? AND space_id=? AND query_id=? AND matches_query=TRUE", args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		counts := map[string]map[string]int{"env": {}, "scene": {}, "username": {}, "tags": {}}
+		for rows.Next() {
+			var raw sql.RawBytes
+			if err := rows.Scan(&raw); err != nil {
+				return nil, err
+			}
+			var fields map[string][]string
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				return nil, err
+			}
+			for key, values := range fields {
+				valuesByKey, ok := counts[key]
+				if !ok {
+					return nil, errors.NewInternalf(errors.CodeInternal, "invalid prepared facet")
+				}
+				for _, value := range values {
+					valuesByKey[value]++
+					if len(valuesByKey) >= 500 {
+						return nil, errPreparedFacetLimit
+					}
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		for key, byValue := range counts {
+			for _, value := range slices.Sorted(maps.Keys(byValue)) {
+				facets[key] = append(facets[key], nativeFacetValue{Value: value, Count: byValue[value]})
+			}
+		}
+		return facets, nil
+	}
+	for _, key := range []string{"env", "scene", "username", "tags"} {
+		query := "SELECT j.value,COUNT(*) AS count FROM " + table + " r,JSON_TABLE(r.facets_json, '$." + key + "[*]' COLUMNS (value VARCHAR(1024) PATH '$')) j WHERE r.org_id=? AND r.space_id=? AND r.query_id=? AND r.matches_query=TRUE GROUP BY BINARY j.value,j.value ORDER BY BINARY j.value LIMIT 500"
+		values, err := scanReadModelRows(ctx, tx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		if len(values) >= 500 {
+			return nil, errPreparedFacetLimit
+		}
+		for _, v := range values {
+			count, err := asInt64(v["count"])
+			if err != nil {
+				return nil, err
+			}
+			facets[key] = append(facets[key], nativeFacetValue{Value: v["value"], Count: int(count)})
+		}
+	}
+
+	return facets, nil
+}
+
 func (h *handler) traceListPreparedAction(r *http.Request, ctx context.Context, org, action string) (any, error) {
 	if action == "list-prepare" || action == "list-publish" {
 		if r.Method != http.MethodPost {
@@ -831,6 +924,18 @@ func (h *handler) traceListPreparedAction(r *http.Request, ctx context.Context, 
 			var p traceListPrepareRequest
 			if err := decodeReadModelJSON(r, &p); err != nil {
 				return nil, err
+			}
+			page, limit := r.Header.Get("X-AIVision-Prepared-Page"), r.Header.Get("X-AIVision-Prepared-Limit")
+			if page != "" || limit != "" {
+				var err error
+				p.page, err = strconv.Atoi(page)
+				if err != nil || p.page < 1 || p.page > 1000000 {
+					return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list page")
+				}
+				p.limit, err = strconv.Atoi(limit)
+				if err != nil || p.limit < 1 || p.limit > 200 {
+					return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list limit")
+				}
 			}
 			return h.backend.traceListPrepare(ctx, org, p)
 		}
@@ -888,10 +993,10 @@ func (h *handler) traceListPreparedAction(r *http.Request, ctx context.Context, 
 
 // Match the worker's observation gate before selecting any display data.
 // A single-span Trace has only one observation to test for model predicates.
-func traceListProjectionFilters(spec map[string]any) (full, singleSpan, raw bool) {
+func traceListProjectionFilters(spec map[string]any, indexedTopics bool) (full, hasModel, modelEquality, raw bool) {
 	// Content predicates may match a child span even when the root IO is complete.
-	if _, content := spec["_allow_sensitive_media"]; content {
-		return false, false, true
+	if _, content := spec["_allow_sensitive_media"]; content && !indexedTopics {
+		return false, false, false, true
 	}
 	filters, _ := spec["filters"].([]any)
 	for _, item := range filters {
@@ -901,17 +1006,19 @@ func traceListProjectionFilters(spec map[string]any) (full, singleSpan, raw bool
 		case "attributes.gen_ai.input.messages", "attributes.gen_ai.output.messages", "ioPreview":
 			full = true
 		case "attributes.gen_ai.request.model":
-			singleSpan = true
+			name, _ := filter["value"].(string)
+			modelEquality = !hasModel && filter["op"] == "=" && name != ""
+			hasModel = true
 		case "attributes.gen_ai.usage.input_tokens", "attributes.gen_ai.usage.output_tokens",
 			"attributes.gen_ai.usage.total_tokens", "attributes.langfuse.trace.tags":
 			// Canonical Trace fields even though their names start with attributes.
 		default:
 			if strings.HasPrefix(field, "attributes.") || strings.HasPrefix(field, "resource.attributes.") {
-				return false, false, true
+				return false, false, false, true
 			}
 		}
 	}
-	return full, singleSpan, false
+	return full, hasModel, modelEquality, false
 }
 
 // The publisher and query normalizer both use Python's str.lower(). Binary
@@ -958,12 +1065,18 @@ func traceListKeywordComplete(row map[string]any, keys string) bool {
 // fence. Both stages bind each Trace to its manifest revision and require the
 // entire source to lie inside the window. All misses retain the raw fallback.
 func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.Tx, org string, p traceListPrepareRequest, candidates []map[string]any, budget int64) error {
-	full, singleSpan, raw := traceListProjectionFilters(p.QuerySpec)
+	allowMedia, topics := p.QuerySpec["_allow_sensitive_media"].(bool)
+	full, hasModel, modelEquality, raw := traceListProjectionFilters(p.QuerySpec, topics)
 	if raw || len(candidates) == 0 || budget <= 0 {
 		return nil
 	}
 	if ready, err := ingest.TraceProjectionSummaryColumnsReady(ctx, tx, s.cfg.TablePrefix); err != nil || !ready {
 		return err
+	}
+	if topics {
+		if ready, err := ingest.TraceProjectionTopicsReady(ctx, tx, s.cfg.TablePrefix); err != nil || !ready {
+			return err
+		}
 	}
 	keyword, keywordArgs := traceListKeywordPredicate(p.QuerySpec)
 	if !full && keyword != "" {
@@ -980,8 +1093,8 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 		maxBytes = 2 << 20
 		keyword, keywordArgs = "", nil
 	}
-	sizeSQL := "OCTET_LENGTH(" + column + ")+OCTET_LENGTH(p.preview_json)+100"
-	columns := column + ",p.preview_json"
+	sizeSQL := "OCTET_LENGTH(" + column + ")+OCTET_LENGTH(p.preview_json)+OCTET_LENGTH(p.agent_uuid)+OCTET_LENGTH(p.space_id)+100"
+	columns := "p.agent_uuid,p.space_id," + column + ",p.preview_json"
 	from := " FROM " + s.readModelTable("trace_projections") + " p JOIN " + s.readModelTable("trace_sources") + " s ON s.org_id=p.org_id AND s.space_id=p.space_id AND s.trace_id=p.trace_id"
 	where := " WHERE p.org_id=? AND p.space_id=? AND p.projection_context=? AND p.semantics_version=1 AND s.source_revision=p.source_revision AND s.dirty=FALSE AND s.scope_valid=TRUE"
 	scope := []any{org, p.SpaceID, p.ProjectionContext}
@@ -995,7 +1108,29 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 	}
 	where += " AND s.min_timestamp>=? AND s.max_timestamp<?"
 	scope = append(scope, p.From*1000000, p.To*1000000)
-	if singleSpan {
+	if topics {
+		// One stale or boundary-crossing Trace must not force a raw scan of
+		// every other Trace. Reuse only whole, current revision proofs.
+		where += " AND p." + ingest.TraceProjectionTopicsMaskColumn + ">=0"
+		sizeSQL += "+OCTET_LENGTH(p." + ingest.TraceProjectionTopicsSourcesColumn + ")+64"
+		columns += ",p." + ingest.TraceProjectionTopicsMaskColumn + ",p." + ingest.TraceProjectionTopicsSourcesColumn
+	}
+	indexedModels := false
+	if modelEquality {
+		var err error
+		indexedModels, err = ingest.TraceProjectionModelsReady(ctx, tx, s.cfg.TablePrefix)
+		if err != nil {
+			return err
+		}
+	}
+	if indexedModels {
+		// Only a complete set from the same whole Trace proves a child
+		// Span match or exclusion. Keep legacy single-Span proofs usable.
+		const models = "p." + ingest.TraceProjectionModelsColumn
+		where += " AND (p.node_count=1 OR " + models + " IS NOT NULL)"
+		sizeSQL += "+COALESCE(OCTET_LENGTH(" + models + "),0)+32"
+		columns += "," + models
+	} else if hasModel {
 		where += " AND p.node_count=1"
 	}
 	if keyword != "" {
@@ -1047,9 +1182,18 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, document, preview, keys string
+		var id, agent, space, document, preview, keys string
 		var matched bool
-		dest := []any{&id, &document, &preview}
+		dest := []any{&id, &agent, &space, &document, &preview}
+		var topicMask int64
+		var topicJSON string
+		if topics {
+			dest = append(dest, &topicMask, &topicJSON)
+		}
+		var modelJSON sql.NullString
+		if indexedModels {
+			dest = append(dest, &modelJSON)
+		}
 		if keyword != "" {
 			dest = append(dest, &keys, &matched)
 		}
@@ -1061,7 +1205,15 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 		if err != nil || item == nil || row["trace_id"] != id {
 			continue
 		}
+		// Legacy payloads could override the resource fields in the display
+		// document. A consistent foreign Agent still proves exclusion without
+		// loading its Spans. An ambiguous identity needs the original source.
+		if strings.TrimSpace(agent) == "" || row["resource.attributes.aivision.agent.id"] != agent ||
+			space != p.SpaceID || row["resource.attributes.aivision.space.id"] != space {
+			continue
+		}
 		if full {
+			delete(row, "_contentIndexV1")
 			_, input := row["attributes.gen_ai.input.messages"]
 			_, output := row["attributes.gen_ai.output.messages"]
 			if complete, present := row["_contentComplete"]; !input || !output || present && complete != true {
@@ -1072,6 +1224,24 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 				continue
 			}
 			row["_contentComplete"] = true
+		}
+		if topics {
+			sources, ok := decodeTopicSources(topicJSON, topicMask)
+			if !ok {
+				continue
+			}
+			if !allowMedia {
+				sources = slices.DeleteFunc(sources, func(item any) bool { return item.(map[string]any)["direction"] != nil })
+			}
+			row["_visibleTopicsV1"] = sources
+			row["_topicsAllowMedia"] = allowMedia
+		}
+		if modelJSON.Valid {
+			models, ok := decodeObservationModels(modelJSON.String)
+			if !ok {
+				continue
+			}
+			row["_observationModelsV1"] = models
 		}
 		io, err := tracePageJSON(preview)
 		if err != nil || io == nil {

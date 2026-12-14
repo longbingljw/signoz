@@ -45,6 +45,8 @@ type nativeListParams struct {
 	IncludeSpans      bool
 	OperationFacts    bool
 	MetadataOnly      bool
+	Topics            *topicFilter
+	ObservationModel  string
 	TokenNullsLast    bool
 	SpansOnly         bool
 	TraceOutline      bool

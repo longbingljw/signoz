@@ -21,6 +21,12 @@ const TraceProjectionMetricsColumn = "metrics_json_v1"
 const TraceProjectionMetricsExpression = "JSON_EXTRACT(row_json,'$._metrics')"
 const TraceProjectionRowKeysColumn = "row_keys_json_v1"
 const TraceProjectionRowKeysExpression = "JSON_KEYS(row_json)"
+const TraceProjectionTopicsMaskColumn = "topics_mask_v1"
+const TraceProjectionTopicsMaskExpression = "JSON_UNQUOTE(JSON_EXTRACT(row_json,'$._contentIndexV1.mask'))"
+const TraceProjectionTopicsSourcesColumn = "topics_sources_v1"
+const TraceProjectionTopicsSourcesExpression = "JSON_EXTRACT(row_json,'$._contentIndexV1.sources')"
+const TraceProjectionModelsColumn = "observation_models_v1"
+const TraceProjectionModelsExpression = "JSON_EXTRACT(row_json,'$._contentIndexV1.models')"
 const TraceProjectionContentColumn = "content_json_v1"
 const TraceProjectionOperationPreviewsColumn = "operation_previews_json_v1"
 const TraceProjectionOperationPreviewsExpression = "JSON_EXTRACT(row_json,'$._operation_previews')"
@@ -59,8 +65,29 @@ var TraceProjectionMetadataExpression = func() string {
 	return "JSON_OBJECT(" + strings.Join(values, ",") + ")"
 }()
 
+// Keep NULL for projections written before classification was available.
+// A zero mask proves no match. A signed -1 requires source inspection.
+func traceProjectionTopicsColumns() [][3]string {
+	return [][3]string{
+		{TraceProjectionTopicsMaskColumn, "BIGINT", TraceProjectionTopicsMaskExpression},
+		{TraceProjectionTopicsSourcesColumn, "LONGTEXT", TraceProjectionTopicsSourcesExpression},
+	}
+}
+
+func traceProjectionModelsColumn() [3]string {
+	return [3]string{TraceProjectionModelsColumn, "LONGTEXT", TraceProjectionModelsExpression}
+}
+
 func traceProjectionSummaryColumns() [][3]string {
-	return [][3]string{{TraceProjectionMetadataColumn, "LONGTEXT", TraceProjectionMetadataExpression}, {TraceProjectionContentColumn, "LONGTEXT", TraceProjectionContentExpression}, {TraceProjectionMetricsVersionColumn, "LONGTEXT", TraceProjectionMetricsVersionExpression}, {TraceProjectionOperationPreviewsColumn, "LONGTEXT", TraceProjectionOperationPreviewsExpression}, {TraceProjectionMetricsColumn, "LONGTEXT", TraceProjectionMetricsExpression}, {TraceProjectionRowKeysColumn, "LONGTEXT", TraceProjectionRowKeysExpression}}
+	columns := append([][3]string{
+		{TraceProjectionMetadataColumn, "LONGTEXT", TraceProjectionMetadataExpression},
+		{TraceProjectionContentColumn, "LONGTEXT", TraceProjectionContentExpression},
+		{TraceProjectionMetricsVersionColumn, "LONGTEXT", TraceProjectionMetricsVersionExpression},
+		{TraceProjectionOperationPreviewsColumn, "LONGTEXT", TraceProjectionOperationPreviewsExpression},
+		{TraceProjectionMetricsColumn, "LONGTEXT", TraceProjectionMetricsExpression},
+		{TraceProjectionRowKeysColumn, "LONGTEXT", TraceProjectionRowKeysExpression},
+	}, traceProjectionTopicsColumns()...)
+	return append(columns, traceProjectionModelsColumn())
 }
 
 func traceProjectionSummaryDefinition(ctx context.Context, db statisticsSchemaReader, prefix string, column [3]string) (bool, bool, error) {
@@ -77,7 +104,8 @@ func traceProjectionSummaryDefinition(ctx context.Context, db statisticsSchemaRe
 		return false, false, err
 	}
 	exact := expression.Valid && (SessionTokenGeneratedExpressionMatches(expression.String, column[2]) || SessionTokenGeneratedExpressionMatches(expression.String, strings.ReplaceAll(column[2], `"`, `\"`)))
-	return strings.EqualFold(kind, column[1]) && strings.ToUpper(strings.Join(strings.Fields(extra), " ")) == "STORED GENERATED" && exact, true, nil
+	kindOK := strings.EqualFold(kind, column[1]) || (column[1] == "BIGINT" && strings.EqualFold(kind, "bigint(20)"))
+	return kindOK && strings.ToUpper(strings.Join(strings.Fields(extra), " ")) == "STORED GENERATED" && exact, true, nil
 }
 
 // Query handlers inspect capability inside their snapshot and never run DDL.
@@ -90,6 +118,24 @@ func TraceProjectionSummaryColumnsReady(ctx context.Context, db statisticsSchema
 		}
 	}
 	return true, nil
+}
+
+// TraceProjectionTopicsReady checks only the topic predicate and its witnesses.
+func TraceProjectionTopicsReady(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, error) {
+	for _, column := range traceProjectionTopicsColumns() {
+		ready, _, err := traceProjectionSummaryDefinition(ctx, db, prefix, column)
+		if err != nil || !ready {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// TraceProjectionModelsReady is independent of topic classification. Missing
+// model lists stay SQL NULL so older projections cannot prove an exclusion.
+func TraceProjectionModelsReady(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, error) {
+	ready, _, err := traceProjectionSummaryDefinition(ctx, db, prefix, traceProjectionModelsColumn())
+	return ready, err
 }
 
 // Supplement enrollment only needs the exact persisted version. It must not
