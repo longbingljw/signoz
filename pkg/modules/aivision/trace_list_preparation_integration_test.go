@@ -24,16 +24,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Real SQL and both production providers. The foreground subprocess never
-// receives fixture bodies; background preparation runs in a separate process.
-func TestOceanBasePreparedTraceList(t *testing.T) {
+func newPreparedTraceListDB(t *testing.T) (*sql.DB, string, string) {
+	t.Helper()
 	dsn := os.Getenv("SIGNOZ_TEST_OCEANBASE_DSN")
 	if dsn == "" {
 		t.Skip("set an isolated SQL DSN for paired summary pagination")
 	}
-	backend, python := os.Getenv("SIGNOZ_TEST_AIVISION_BACKEND"), os.Getenv("SIGNOZ_TEST_NATIVE_PYTHON")
-	require.NotEmpty(t, backend)
-	require.NotEmpty(t, python)
 	db, err := sql.Open("mysql", dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
@@ -46,6 +42,127 @@ func TestOceanBasePreparedTraceList(t *testing.T) {
 			require.NoError(t, e)
 		}
 	})
+	return db, prefix, org
+}
+
+// Only one worker is running. After A starts, only B requests preparation.
+// Neither job should need to wait for lease or job expiry.
+func TestOceanBasePreparedTraceListWorkerRecovery(t *testing.T) {
+	db, prefix, org := newPreparedTraceListDB(t)
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: prefix}}
+	ctx := context.Background()
+	for _, scenario := range []string{"snapshot", "publication", "previously-prepared", "waiting-before-new-arrival"} {
+		t.Run(scenario, func(t *testing.T) {
+			p := validPreparedRequest()
+			p.SpaceID, p.User, p.AgentProduct = scenario, "subject", "OpenCode"
+			f := tracePageIntegrationFixture{db: db, table: s.tracesTable(), org: org, start: time.UnixMilli(150)}
+			first, late := f.pair(p.SpaceID, 1)
+			second, _ := f.pair(p.SpaceID, 2)
+			other, _ := f.pair(p.SpaceID, 3)
+			other.start += int64(100 * time.Millisecond)
+			other.end += int64(100 * time.Millisecond)
+			insertPreparedListFixture(t, f, []tracePageIntegrationSpan{first, second, other})
+			_, err := db.Exec("INSERT INTO "+s.readModelTable("trace_projection_coverage")+" (org_id,space_id,complete) VALUES (?,?,TRUE)", org, p.SpaceID)
+			require.NoError(t, err)
+			for _, span := range []tracePageIntegrationSpan{first, second, other} {
+				_, err = db.Exec("INSERT INTO "+s.readModelTable("trace_sources")+" (org_id,space_id,trace_id,source_revision,user_id,agent_product,scope_valid,min_timestamp,max_timestamp) VALUES (?,?,?,3,?,?,TRUE,?,?)", org, p.SpaceID, span.traceID, p.User, p.AgentProduct, span.start, span.start)
+				require.NoError(t, err)
+			}
+			prepare := func(request traceListPrepareRequest) string {
+				t.Helper()
+				result, err := s.traceListPrepare(ctx, org, request)
+				require.NoError(t, err)
+				require.Equal(t, "preparing", result.(map[string]any)["state"])
+				return result.(map[string]any)["query_id"].(string)
+			}
+			claim := func(id string, limit int) traceListPublishRequest {
+				t.Helper()
+				result, err := s.traceListWork(ctx, org, p.SpaceID, p.ProjectionContext, "single-worker", limit)
+				require.NoError(t, err)
+				job := result.(map[string]any)["job"].(map[string]any)
+				require.Equal(t, id, job["query_id"])
+				require.Equal(t, true, job["compact_nonmatch"])
+				request := traceListPublishRequest{SpaceID: p.SpaceID, QueryID: id, LeaseToken: job["lease_token"].(string), MaintenanceGeneration: job["maintenance_generation"].(int64)}
+				for _, c := range job["candidates"].([]map[string]any) {
+					request.Rows = append(request.Rows, traceListPreparedRow{TraceID: c["trace_id"].(string), SourceRevision: c["source_revision"].(int64), Eligible: true})
+				}
+				return request
+			}
+			publish := func(request traceListPublishRequest) map[string]any {
+				t.Helper()
+				result, err := s.traceListPublish(ctx, org, request)
+				require.NoError(t, err)
+				return result.(map[string]any)
+			}
+			a := prepare(p)
+			batch := claim(a, 1)
+			require.Equal(t, first.traceID, batch.Rows[0].TraceID)
+			require.Equal(t, int64(3), batch.Rows[0].SourceRevision)
+			q := p
+			q.From, q.To = 200, 300
+			if scenario == "waiting-before-new-arrival" {
+				// A has made progress, then waited five seconds. A steady stream of
+				// newer one-row searches must not keep jumping ahead of A.
+				require.Equal(t, "preparing", publish(batch)["state"])
+				now := time.Now().Unix()
+				_, err = db.Exec("UPDATE "+s.readModelTable("trace_list_jobs")+" SET created_at=?,lease_until=? WHERE query_id=?", now-10, now-5+traceListPreparedLeaseSeconds, a)
+				require.NoError(t, err)
+				b := prepare(q)
+				require.Equal(t, "ready", publish(claim(a, 1))["state"])
+				require.Equal(t, "ready", publish(claim(b, 1))["state"])
+				return
+			}
+			if scenario == "previously-prepared" {
+				require.Equal(t, "preparing", publish(batch)["state"])
+				batch = claim(a, 1)
+				require.Equal(t, second.traceID, batch.Rows[0].TraceID)
+			}
+			// Force A to be oldest even at sub-second test speeds. Reconciliation
+			// alone must not act like progress and reset the idle deadline.
+			now := time.Now().Unix()
+			expiry := now + 300
+			_, err = db.Exec("UPDATE "+s.readModelTable("trace_list_jobs")+" SET created_at=?,lease_until=?,expires_at=? WHERE query_id=?", now-10, now+traceListPreparedLeaseSeconds, expiry, a)
+			require.NoError(t, err)
+			insertPreparedListFixture(t, f, []tracePageIntegrationSpan{late})
+			_, err = db.Exec("UPDATE "+s.readModelTable("trace_sources")+" SET source_revision=4,max_timestamp=? WHERE org_id=? AND space_id=? AND trace_id=?", late.start, org, p.SpaceID, first.traceID)
+			require.NoError(t, err)
+			if scenario == "snapshot" {
+				snapshot, err := s.traceSourceSnapshot(ctx, org, p.SpaceID, first.traceID)
+				require.NoError(t, err)
+				require.Equal(t, int64(4), snapshot.(map[string]any)["source_revision"])
+				// No publication or client retry for A.
+			} else {
+				require.Equal(t, readModelUnsupported("source_revision_changed"), publish(batch))
+			}
+			b := prepare(q)
+			// B arrived in the same second as A's last claim. Unserved work wins ties.
+			_, err = db.Exec("UPDATE "+s.readModelTable("trace_list_jobs")+" SET created_at=? WHERE query_id=?", now, b)
+			require.NoError(t, err)
+			require.Equal(t, "ready", publish(claim(b, 2))["state"])
+			page, err := s.traceListPage(ctx, org, p.SpaceID, b, 1, 20)
+			require.NoError(t, err)
+			meta := page.(map[string]any)["meta"].(map[string]any)
+			require.Equal(t, 1, meta["windowTotalItems"])
+			require.Equal(t, 0, meta["totalItems"])
+			retry := claim(a, 2)
+			require.Equal(t, []traceListPreparedRow{{TraceID: first.traceID, SourceRevision: 4, Eligible: true}, {TraceID: second.traceID, SourceRevision: 3, Eligible: true}}, retry.Rows)
+			var deadline int64
+			require.NoError(t, db.QueryRow("SELECT expires_at FROM "+s.readModelTable("trace_list_jobs")+" WHERE query_id=?", a).Scan(&deadline))
+			require.Equal(t, expiry, deadline)
+			require.Greater(t, deadline, time.Now().Unix())
+			require.Equal(t, readModelUnsupported("preparation_lease_expired"), publish(batch))
+			require.Equal(t, "ready", publish(retry)["state"])
+		})
+	}
+}
+
+// Real SQL and both production providers. The foreground subprocess never
+// receives fixture bodies; background preparation runs in a separate process.
+func TestOceanBasePreparedTraceList(t *testing.T) {
+	db, prefix, org := newPreparedTraceListDB(t)
+	backend, python := os.Getenv("SIGNOZ_TEST_AIVISION_BACKEND"), os.Getenv("SIGNOZ_TEST_NATIVE_PYTHON")
+	require.NotEmpty(t, backend)
+	require.NotEmpty(t, python)
 	start := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
 	var lastWire string
 	fixture := tracePageIntegrationFixture{db: db, table: "`" + prefix + "_traces`", org: org, start: start, lastWire: &lastWire}

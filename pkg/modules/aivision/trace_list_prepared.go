@@ -23,6 +23,10 @@ import (
 )
 
 const traceListPreparedContract = "native-trace-list-prepared-v1"
+
+// Invalidate prepared exclusions made before scoped queries required a known
+// Agent identity. The wire contract and reusable Trace projections are unchanged.
+const traceListPreparedSemantics = "scoped-agent-v2"
 const traceListPreparedRowLimit = 64 << 10
 const traceListPreparedCacheLimit = 256 << 20
 const traceListPreparedCandidateLimit = 50000
@@ -101,7 +105,7 @@ func traceListQueryID(p traceListPrepareRequest) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(append([]byte(traceListPreparedContract+"\n"), raw...))
+	sum := sha256.Sum256(append([]byte(traceListPreparedContract+"\n"+traceListPreparedSemantics+"\n"), raw...))
 	return hex.EncodeToString(sum[:]), nil
 }
 func traceListScope(p traceListPrepareRequest) map[string]any {
@@ -141,6 +145,11 @@ func validateTraceListPreparedRow(p traceListPreparedRow) error {
 	key, err := hex.DecodeString(p.SortKey)
 	if err != nil || len(key) > 2048 || p.Matches && len(key) == 0 {
 		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list sort key")
+	}
+	// A compact exclusion contributes to the window count but has no display
+	// data. Older workers that send a summary still pass every check below.
+	if p.Eligible && !p.Matches && len(p.Row) == 0 && len(p.Facets) == 0 && p.SortKey == "" {
+		return nil
 	}
 	if p.Eligible {
 		row, err := tracePageJSON(string(p.Row))
@@ -304,7 +313,7 @@ func (s *oceanBaseStore) traceListPrepare(ctx context.Context, org string, p tra
 		if current && old.Expires > now-3600 && old.State != "ready" {
 			return traceListFailure(id, old, 3036, "preparation_expired"), nil
 		}
-		j, err = s.refreshTraceListManifest(ctx, tx, org, id, old, generation, now)
+		j, err = s.refreshTraceListManifest(ctx, tx, org, id, old, generation, now+traceListPreparedIdleSeconds)
 		if err != nil {
 			return nil, err
 		}
@@ -372,6 +381,36 @@ func (s *oceanBaseStore) traceListPrepare(ctx context.Context, org string, p tra
 	}
 	return traceListEnvelope(id, j), nil
 }
+
+// Limit the indexed pending scan before checking scope and revision. A worker
+// that abandoned a stale snapshot may be the only remaining reader of this job.
+func (s *oceanBaseStore) traceListPending(ctx context.Context, tx *sql.Tx, org, id string, p traceListPrepareRequest, limit int) ([]map[string]any, bool, error) {
+	where, scope := traceListCandidateWhere(org, p)
+	query := "SELECT r.trace_id,r.source_revision,s.trace_id IS NULL FROM (SELECT trace_id,source_revision FROM " + s.readModelTable("trace_list_rows") +
+		" WHERE org_id=? AND space_id=? AND query_id=? AND prepared=FALSE ORDER BY trace_id LIMIT ?) r LEFT JOIN " + s.readModelTable("trace_sources") +
+		" s ON s.trace_id=r.trace_id AND s.source_revision=r.source_revision AND " + where + " ORDER BY r.trace_id"
+	args := append([]any{org, p.SpaceID, id, limit}, scope...)
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	batch := make([]map[string]any, 0, limit)
+	for rows.Next() {
+		var trace string
+		var revision int64
+		var stale bool
+		if err := rows.Scan(&trace, &revision, &stale); err != nil {
+			return nil, false, err
+		}
+		if stale {
+			return nil, true, nil
+		}
+		batch = append(batch, map[string]any{"trace_id": trace, "source_revision": revision})
+	}
+	return batch, false, rows.Err()
+}
+
 func (s *oceanBaseStore) traceListWork(ctx context.Context, org, space, projection, worker string, limit int) (any, error) {
 	tx, err := s.beginReadModel(ctx, false)
 	if err != nil {
@@ -387,7 +426,13 @@ func (s *oceanBaseStore) traceListWork(ctx context.Context, org, space, projecti
 	}
 	now := time.Now().Unix()
 	var id string
-	err = tx.QueryRowContext(ctx, "SELECT query_id FROM "+s.readModelTable("trace_list_jobs")+" WHERE org_id=? AND space_id=? AND projection_context=? AND state='preparing' AND maintenance_generation=? AND expires_at>? AND (lease_until<? OR worker_id=?) ORDER BY created_at,query_id LIMIT 1 FOR UPDATE", org, space, projection, generation, now, now, worker).Scan(&id)
+	// Order by time of arrival or last service. Add the lease duration to
+	// created_at to compare it with lease_until. Unclaimed jobs win ties,
+	// but new arrivals cannot indefinitely overtake a waiting large job.
+	query := "SELECT query_id FROM " + s.readModelTable("trace_list_jobs") +
+		" WHERE org_id=? AND space_id=? AND projection_context=? AND state='preparing' AND maintenance_generation=? AND expires_at>? AND (lease_until<? OR worker_id=?)" +
+		" ORDER BY CASE WHEN lease_until=0 THEN created_at+? ELSE lease_until END,lease_until,created_at,query_id LIMIT 1 FOR UPDATE"
+	err = tx.QueryRowContext(ctx, query, org, space, projection, generation, now, now, worker, traceListPreparedLeaseSeconds).Scan(&id)
 	if err == sql.ErrNoRows {
 		return map[string]any{"supported": true, "contract": traceListPreparedContract, "job": nil}, nil
 	}
@@ -406,9 +451,28 @@ func (s *oceanBaseStore) traceListWork(ctx context.Context, org, space, projecti
 	if _, err = tx.ExecContext(ctx, "UPDATE "+s.readModelTable("trace_list_jobs")+" SET lease_token=?,lease_until=?,worker_id=? WHERE org_id=? AND space_id=? AND query_id=?", token, now+traceListPreparedLeaseSeconds, worker, org, space, id); err != nil {
 		return nil, err
 	}
-	rows, err := scanReadModelRows(ctx, tx, "SELECT trace_id,source_revision FROM "+s.readModelTable("trace_list_rows")+" WHERE org_id=? AND space_id=? AND query_id=? AND prepared=FALSE ORDER BY trace_id LIMIT ?", org, space, id, limit)
+	rows, stale, err := s.traceListPending(ctx, tx, org, id, j.Request, limit)
 	if err != nil {
 		return nil, err
+	}
+	if stale {
+		j, err = s.refreshTraceListManifest(ctx, tx, org, id, j, generation, j.Expires)
+		if err != nil {
+			return nil, err
+		}
+		if j.State != "preparing" {
+			if err = tx.Commit(); err != nil {
+				return nil, err
+			}
+			return map[string]any{"supported": true, "contract": traceListPreparedContract, "job": nil}, nil
+		}
+		rows, stale, err = s.traceListPending(ctx, tx, org, id, j.Request, limit)
+		if err != nil {
+			return nil, err
+		}
+		if stale {
+			return nil, errors.NewInternalf(errors.CodeInternal, "prepared candidate manifest changed under maintenance lock")
+		}
 	}
 	if err := s.traceListReuseProjections(ctx, tx, org, j.Request, rows, projectionBatchPayloadLimit-(128<<10)); err != nil {
 		return nil, err
@@ -422,6 +486,7 @@ func (s *oceanBaseStore) traceListWork(ctx context.Context, org, space, projecti
 	job["query_id"] = id
 	job["lease_token"] = token
 	job["maintenance_generation"] = generation
+	job["compact_nonmatch"] = true
 	job["candidates"] = rows
 	return map[string]any{"supported": true, "contract": traceListPreparedContract, "job": job}, nil
 }
@@ -525,6 +590,30 @@ func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p tra
 		if len(state) != len(p.Rows) {
 			return readModelUnsupported("source_revision_changed"), nil
 		}
+		// Check the final manifest before writing this batch. A previously
+		// prepared source or the candidate set may have changed while the
+		// pending rows remain current. Repair only the manifest on conflict.
+		next := j.Prepared
+		for _, prepared := range state {
+			if !prepared {
+				next++
+			}
+		}
+		if next == j.Total {
+			current, err := s.traceListSourcesCurrent(ctx, tx, org, p.QueryID, j)
+			if err != nil {
+				return nil, err
+			}
+			if !current {
+				if _, err = s.refreshTraceListManifest(ctx, tx, org, p.QueryID, j, generation, j.Expires); err != nil {
+					return nil, err
+				}
+				if err = tx.Commit(); err != nil {
+					return nil, err
+				}
+				return readModelUnsupported("source_revision_changed"), nil
+			}
+		}
 		for _, row := range p.Rows {
 			if state[row.TraceID] {
 				continue
@@ -556,13 +645,6 @@ func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p tra
 			j.Bytes += int64(len(raw))
 		}
 		if j.Prepared == j.Total && j.State != "failed" {
-			current, err := s.traceListSourcesCurrent(ctx, tx, org, p.QueryID, j)
-			if err != nil {
-				return nil, err
-			}
-			if !current {
-				return readModelUnsupported("source_revision_changed"), nil
-			}
 			j.State = "ready"
 		}
 	}
@@ -971,7 +1053,7 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 // candidates instead of restarting the entire frozen window on every ingest.
 // The caller holds the maintenance fence and job lock, so the metadata manifest
 // cannot race a tracked raw mutation while it is reconciled.
-func (s *oceanBaseStore) refreshTraceListManifest(ctx context.Context, tx *sql.Tx, org, id string, j traceListJob, generation, now int64) (traceListJob, error) {
+func (s *oceanBaseStore) refreshTraceListManifest(ctx context.Context, tx *sql.Tx, org, id string, j traceListJob, generation, expires int64) (traceListJob, error) {
 	where, args := traceListCandidateWhere(org, j.Request)
 	var count int
 	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+s.readModelTable("trace_sources")+" s WHERE "+where, args...).Scan(&count); err != nil {
@@ -1021,7 +1103,7 @@ func (s *oceanBaseStore) refreshTraceListManifest(ctx context.Context, tx *sql.T
 			j.State = "ready"
 		}
 	}
-	j.Expires = now + traceListPreparedIdleSeconds
+	j.Expires = expires
 	_, err := tx.ExecContext(ctx, "UPDATE "+s.readModelTable("trace_list_jobs")+" SET state=?,reason=?,failure_code=?,maintenance_generation=?,candidate_count=?,prepared_count=?,cache_bytes=?,expires_at=? WHERE org_id=? AND space_id=? AND query_id=?", j.State, j.Reason, j.FailureCode, j.Generation, j.Total, j.Prepared, j.Bytes, j.Expires, org, j.Request.SpaceID, id)
 	return j, err
 }

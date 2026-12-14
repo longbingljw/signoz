@@ -26,6 +26,10 @@ func TestPreparedQueryIdentityBindsScopeAndPredicatesButRejectsPagination(t *tes
 	require.NoError(t, validateTraceListPrepare(p))
 	id, err := traceListQueryID(p)
 	require.NoError(t, err)
+	// A previously prepared exclusion for a missing Agent identity cannot be
+	// reused, even when the request and all source revisions are unchanged.
+	require.NotEqual(t, "a26d8c5c1392dbb430754d60c6bcac1feb502f4f2bbd682610d10e8c5e6e8ab4", id)
+	require.Equal(t, "native-trace-list-prepared-v1", traceListPreparedContract)
 	other := validPreparedRequest()
 	other.User = "another"
 	otherID, _ := traceListQueryID(other)
@@ -63,6 +67,24 @@ func TestPreparedPublicationRejectsFullBodiesAndUnboundedMetadata(t *testing.T) 
 	p.Facets["tags"] = []string{"same", "same"}
 	require.Error(t, validateTraceListPreparedRow(p))
 }
+
+func TestPreparedCompactNonmatchAcceptsOnlyAnEligibilityEnvelope(t *testing.T) {
+	row := traceListPreparedRow{TraceID: "abc", SourceRevision: 4, Eligible: true}
+	require.NoError(t, validateTraceListPreparedRow(row))
+	for _, change := range []func(*traceListPreparedRow){
+		func(p *traceListPreparedRow) { p.TraceID = "" },
+		func(p *traceListPreparedRow) { p.SourceRevision = 0 },
+		func(p *traceListPreparedRow) { p.SortKey = "ab" },
+		func(p *traceListPreparedRow) { p.Facets = map[string][]string{"tags": {"tag"}} },
+		func(p *traceListPreparedRow) { p.Row = json.RawMessage(`{"trace_id":"abc"}`) },
+		func(p *traceListPreparedRow) { p.Matches, p.SortKey = true, "ab" },
+	} {
+		invalid := row
+		change(&invalid)
+		require.Error(t, validateTraceListPreparedRow(invalid))
+	}
+}
+
 func TestPreparedPageCannotReadAnotherOrganizationJob(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
@@ -168,6 +190,8 @@ func TestPreparedPublishCacheLimitPersistsTerminalState(t *testing.T) {
 	expectProjectionMaintenance(mock, true, true)
 	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 2, 1, 256<<20, time.Now().Unix()+900))
 	mock.ExpectQuery("SELECT r.trace_id,r.source_revision,r.prepared,s.source_revision").WillReturnRows(sqlmock.NewRows([]string{"trace_id", "revision", "prepared", "current"}).AddRow("abc", 1, false, 1))
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM .*trace_sources`).WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(2))
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM .*trace_list_rows`).WillReturnRows(sqlmock.NewRows([]string{"changed"}).AddRow(0))
 	mock.ExpectExec("UPDATE `test_trace_list_jobs` SET state").WithArgs("failed", "preparation_cache_limit", 3036, 1, int64(256<<20), sqlmock.AnyArg(), sqlmock.AnyArg(), "org", "space", strings.Repeat("b", 64)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	result, err := s.traceListPublish(context.Background(), "org", traceListPublishRequest{SpaceID: "space", QueryID: strings.Repeat("b", 64), LeaseToken: "token", MaintenanceGeneration: 1, Rows: []traceListPreparedRow{validPreparedRow()}})
@@ -247,7 +271,7 @@ func TestPreparedManifestRefreshRetainsUnchangedCompletedRows(t *testing.T) {
 	mock.ExpectRollback()
 	tx, err := s.beginReadModel(context.Background(), false)
 	require.NoError(t, err)
-	updated, err := s.refreshTraceListManifest(context.Background(), tx, "org", strings.Repeat("b", 64), j, 1, time.Now().Unix())
+	updated, err := s.refreshTraceListManifest(context.Background(), tx, "org", strings.Repeat("b", 64), j, 1, j.Expires)
 	require.NoError(t, err)
 	require.Equal(t, 2, updated.Prepared)
 	require.Equal(t, int64(400), updated.Bytes)
@@ -426,17 +450,19 @@ func TestPreparedWorkBatchReturnsOnlyProvenKeywordResults(t *testing.T) {
 	id := strings.Repeat("b", 64)
 	mock.ExpectBegin()
 	expectProjectionMaintenance(mock, true, true)
-	mock.ExpectQuery("SELECT query_id FROM").WillReturnRows(sqlmock.NewRows([]string{"query_id"}).AddRow(id))
+	mock.ExpectQuery(`SELECT query_id FROM .* ORDER BY CASE WHEN lease_until=0 THEN created_at\+\? ELSE lease_until END,lease_until,created_at,query_id LIMIT 1 FOR UPDATE`).
+		WithArgs("org", "space", p.ProjectionContext, 1, sqlmock.AnyArg(), sqlmock.AnyArg(), "worker", traceListPreparedLeaseSeconds).
+		WillReturnRows(sqlmock.NewRows([]string{"query_id"}).AddRow(id))
 	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(p, "preparing", 25, 0, 0, time.Now().Unix()+900))
 	mock.ExpectExec("UPDATE .* SET lease_token").WillReturnResult(sqlmock.NewResult(0, 1))
-	candidates := sqlmock.NewRows([]string{"trace_id", "source_revision"})
+	candidates := sqlmock.NewRows([]string{"trace_id", "source_revision", "stale"})
 	sizes := sqlmock.NewRows([]string{"trace_id", "size"})
 	scope := []driver.Value{"org", "space", p.ProjectionContext, "owner", "product", int64(100000000), int64(200000000)}
 	preflight := append([]driver.Value{}, scope...)
 	fetch := append([]driver.Value{p.QuerySpec["keyword"], p.QuerySpec["input_keyword"]}, scope...)
 	for i := 1; i <= 25; i++ {
 		trace := strconv.Itoa(i)
-		candidates.AddRow(trace, i)
+		candidates.AddRow(trace, i, false)
 		preflight = append(preflight, trace, int64(i))
 		if i == 25 { // An out-of-window or stale projection is absent.
 			continue
@@ -448,7 +474,8 @@ func TestPreparedWorkBatchReturnsOnlyProvenKeywordResults(t *testing.T) {
 		sizes.AddRow(trace, 512)
 		fetch = append(fetch, trace, int64(i))
 	}
-	mock.ExpectQuery("SELECT trace_id,source_revision FROM .*prepared=FALSE ORDER BY trace_id LIMIT").WithArgs("org", "space", id, 25).WillReturnRows(candidates)
+	mock.ExpectQuery("SELECT r.trace_id,r.source_revision,s.trace_id IS NULL FROM .*prepared=FALSE ORDER BY trace_id LIMIT .*LEFT JOIN .*trace_sources.*s.source_revision=r.source_revision").
+		WithArgs("org", "space", id, 25, "org", "space", int64(200000000), int64(100000000), "owner", "product").WillReturnRows(candidates)
 	expectProjectionSummaryCapability(mock)
 	mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", ingest.TraceProjectionRowKeysColumn).
 		WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}).AddRow("longtext", "STORED GENERATED", ingest.TraceProjectionRowKeysExpression))
@@ -470,7 +497,9 @@ func TestPreparedWorkBatchReturnsOnlyProvenKeywordResults(t *testing.T) {
 	mock.ExpectCommit()
 	got, err := s.traceListWork(context.Background(), "org", "space", p.ProjectionContext, "worker", 25)
 	require.NoError(t, err)
-	rows := got.(map[string]any)["job"].(map[string]any)["candidates"].([]map[string]any)
+	job := got.(map[string]any)["job"].(map[string]any)
+	require.Equal(t, true, job["compact_nonmatch"])
+	rows := job["candidates"].([]map[string]any)
 	require.Len(t, rows, 25)
 	for i, row := range rows {
 		if i >= 2 {
@@ -485,6 +514,38 @@ func TestPreparedWorkBatchReturnsOnlyProvenKeywordResults(t *testing.T) {
 		require.Equal(t, int64(i+1), summary["sourceRevision"])
 		require.NotContains(t, summary, "attributes.gen_ai.input.messages")
 	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreparedWorkReconcilesADepartedSourceWithoutExtendingIdleDeadline(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	p := validPreparedRequest()
+	id := strings.Repeat("b", 64)
+	expiry := time.Now().Unix() + 300
+	mock.ExpectBegin()
+	expectProjectionMaintenance(mock, true, true)
+	mock.ExpectQuery("SELECT query_id FROM .* FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"query_id"}).AddRow(id))
+	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(p, "preparing", 1, 0, 0, expiry))
+	mock.ExpectExec("UPDATE .* SET lease_token").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT r.trace_id,r.source_revision,s.trace_id IS NULL .*LEFT JOIN .*trace_sources").
+		WithArgs("org", "space", id, 25, "org", "space", int64(200000000), int64(100000000), "owner", "product").
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "source_revision", "stale"}).AddRow("abc", 3, true))
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM .*trace_sources`).WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(0))
+	mock.ExpectExec("DELETE r FROM .*trace_list_rows.* LEFT JOIN .*trace_sources.*BINARY s.user_id=BINARY .*BINARY s.agent_product=BINARY").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("INSERT IGNORE INTO .*trace_list_rows").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`SELECT COUNT\(\*\),COALESCE\(SUM\(prepared\),0\),COALESCE\(SUM\(encoded_bytes\),0\)`).
+		WillReturnRows(sqlmock.NewRows([]string{"total", "prepared", "bytes"}).AddRow(0, 0, 0))
+	mock.ExpectExec("UPDATE .*trace_list_jobs.* SET state").
+		WithArgs("ready", "", 0, int64(1), 0, 0, int64(0), expiry, "org", "space", id).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	result, err := s.traceListWork(context.Background(), "org", p.SpaceID, p.ProjectionContext, "worker", 25)
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"supported": true, "contract": traceListPreparedContract, "job": nil}, result)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -694,7 +755,7 @@ func TestPreparedManifestGenerationChangeClearsOldRowsEvenAboveLimit(t *testing.
 	mock.ExpectCommit()
 	tx, err := s.beginReadModel(ctx, false)
 	require.NoError(t, err)
-	failed, err := s.refreshTraceListManifest(ctx, tx, "org", id, j, 2, now)
+	failed, err := s.refreshTraceListManifest(ctx, tx, "org", id, j, 2, now+traceListPreparedIdleSeconds)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
 	require.Equal(t, "failed", failed.State)
@@ -718,7 +779,7 @@ func TestPreparedManifestGenerationChangeClearsOldRowsEvenAboveLimit(t *testing.
 	mock.ExpectCommit()
 	tx, err = s.beginReadModel(ctx, false)
 	require.NoError(t, err)
-	refreshed, err := s.refreshTraceListManifest(ctx, tx, "org", id, failed, 2, now+1)
+	refreshed, err := s.refreshTraceListManifest(ctx, tx, "org", id, failed, 2, now+1+traceListPreparedIdleSeconds)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
 	require.Equal(t, "preparing", refreshed.State)
