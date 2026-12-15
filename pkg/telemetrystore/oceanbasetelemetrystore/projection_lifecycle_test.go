@@ -42,6 +42,7 @@ func expectLifecycleSummaries(mock sqlmock.Sqlmock, topicsReady, modelsReady boo
 	metadata := func() {
 		expect(ingest.TraceProjectionMetadataColumn, "longtext", ingest.TraceProjectionMetadataExpression)
 		expect(ingest.TraceProjectionContentColumn, "longtext", ingest.TraceProjectionContentExpression)
+		expect(ingest.TraceProjectionRootColumn, "longtext", ingest.TraceProjectionRootExpression)
 	}
 	topics := func() {
 		expect(ingest.TraceProjectionTopicsMaskColumn, "bigint(20)", ingest.TraceProjectionTopicsMaskExpression)
@@ -352,7 +353,15 @@ func TestProjectionLifecycleSuspendedMetricsUpgradeRemainsPending(t *testing.T) 
 	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_rows").WillReturnResult(sqlmock.NewResult(0, 0))
 	expectLifecycleVersion(mock)
 	expectLifecycleStatisticsReady(mock, true)
-	columns := [][2]string{{ingest.TraceProjectionMetadataColumn, ingest.TraceProjectionMetadataExpression}, {ingest.TraceProjectionContentColumn, ingest.TraceProjectionContentExpression}, {ingest.TraceProjectionMetricsVersionColumn, ingest.TraceProjectionMetricsVersionExpression}, {ingest.TraceProjectionOperationPreviewsColumn, ingest.TraceProjectionOperationPreviewsExpression}}
+	pageColumns := [][2]string{
+		{ingest.TraceProjectionMetadataColumn, ingest.TraceProjectionMetadataExpression},
+		{ingest.TraceProjectionContentColumn, ingest.TraceProjectionContentExpression},
+		{ingest.TraceProjectionRootColumn, ingest.TraceProjectionRootExpression},
+	}
+	columns := append(pageColumns,
+		[2]string{ingest.TraceProjectionMetricsVersionColumn, ingest.TraceProjectionMetricsVersionExpression},
+		[2]string{ingest.TraceProjectionOperationPreviewsColumn, ingest.TraceProjectionOperationPreviewsExpression},
+	)
 	for _, column := range columns {
 		mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column[0]).WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}).AddRow("longtext", "STORED GENERATED", column[1]))
 	}
@@ -360,7 +369,7 @@ func TestProjectionLifecycleSuspendedMetricsUpgradeRemainsPending(t *testing.T) 
 		mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column).WillReturnError(sql.ErrNoRows)
 	}
 	mock.ExpectQuery("SELECT generation FROM .*enabled=TRUE.*suspended=FALSE").WillReturnError(sql.ErrNoRows)
-	for _, column := range columns[:2] {
+	for _, column := range pageColumns {
 		mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column[0]).WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}).AddRow("longtext", "STORED GENERATED", column[1]))
 	}
 	mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", ingest.TraceProjectionMetadataColumn).WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}).AddRow("longtext", "STORED GENERATED", ingest.TraceProjectionMetadataExpression))
