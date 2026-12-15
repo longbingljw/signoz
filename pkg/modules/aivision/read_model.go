@@ -94,20 +94,20 @@ func validateTraceProjection(p traceProjection) error {
 		return err
 	}
 	if !validTraceRootEvidence(row) {
-		return fmt.Errorf("invalid projection root evidence")
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid projection root evidence")
 	}
 	if _, present := row["root_status"]; present && row["status_code"] != json.Number(strconv.Itoa(p.Status)) {
-		return fmt.Errorf("projection status differs from root evidence")
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "projection status differs from root evidence")
 	}
 	if !validTracePreview(preview, row["rootObservationId"]) {
-		return fmt.Errorf("invalid projection preview contract")
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid projection preview contract")
 	}
 	// Publishers may duplicate the preview in the canonical row. Do not
 	// persist conflicting v2 provenance in the two representations.
 	if embedded, present := row["ioPreview"]; present {
 		duplicate, _ := embedded.(map[string]any)
 		if (preview["version"] == "native-trace-preview-v2" || duplicate["version"] == "native-trace-preview-v2") && !reflect.DeepEqual(duplicate, preview) {
-			return fmt.Errorf("inconsistent projection preview")
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "inconsistent projection preview")
 		}
 	}
 
