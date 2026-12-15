@@ -114,7 +114,13 @@ func traceListQueryID(p traceListPrepareRequest) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(append([]byte(traceListPreparedContract+"\n"+traceListPreparedSemantics+"\n"), raw...))
+	semantics := traceListPreparedSemantics
+	if p.PartialSummaries {
+		// Old opt-in jobs could treat a sort or display overflow as an
+		// undecidable predicate. Leave ordinary prepared jobs reusable.
+		semantics += "/confirmed-matches-v1"
+	}
+	sum := sha256.Sum256(append([]byte(traceListPreparedContract+"\n"+semantics+"\n"), raw...))
 	return hex.EncodeToString(sum[:]), nil
 }
 func traceListScope(p traceListPrepareRequest) map[string]any {
@@ -182,8 +188,43 @@ func validTraceListSources(value any) bool {
 	return true
 }
 
-// A partial summary contains only routing and display metadata. Never accept a
-// fabricated complete preview, content locator, or usage for an oversized Trace.
+// Only a size-limited display row can retain a match proved on the complete
+// source. Publication checks its revision against both the manifest and source.
+func validPartialTraceMatch(row map[string]any, revision int64, scope *traceListPrepareRequest) bool {
+	proof, confirmed := row["_confirmedMatchRevision"]
+	sources, hasSources := row["_matchedContentSources"]
+	if !confirmed {
+		return !hasSources
+	}
+	number, _ := proof.(json.Number)
+	if n, err := number.Int64(); err != nil || n < 1 || n != revision || row["summaryReason"] != "summary_row_capacity" {
+		return false
+	}
+	if hasSources && !validTraceListSources(sources) {
+		return false
+	}
+	// The first validation pass runs before the job's permission scope is loaded.
+	if scope == nil {
+		return true
+	}
+	media, contentQuery := scope.QuerySpec["_allow_sensitive_media"]
+	if !hasSources {
+		return !contentQuery
+	}
+	allowMedia, ok := media.(bool)
+	if !ok {
+		return false
+	}
+	if !allowMedia {
+		for _, item := range sources.([]any) {
+			if _, file := item.(map[string]any)["direction"]; file {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func validatePartialTraceRow(p traceListPreparedRow, scope *traceListPrepareRequest) error {
 	if scope != nil && !scope.PartialSummaries || !p.Eligible || len(p.Facets) != 0 || (p.SummaryState != "partial" && p.SummaryState != "unknown") {
 		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary state")
@@ -204,10 +245,14 @@ func validatePartialTraceRow(p traceListPreparedRow, scope *traceListPrepareRequ
 	default:
 		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary reason")
 	}
+	if !validPartialTraceMatch(row, p.SourceRevision, scope) {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary match evidence")
+	}
 	for key := range row {
 		switch key {
 		case "trace_id", "name", "start_time_unix_nano", "end_time_unix_nano", "duration_ms", "status_code", "span_count",
-			"resource.attributes.aivision.space.id", "resource.attributes.aivision.agent.id", "summaryPartial", "summaryReason":
+			"resource.attributes.aivision.space.id", "resource.attributes.aivision.agent.id", "summaryPartial", "summaryReason",
+			"_confirmedMatchRevision", "_matchedContentSources":
 		default:
 			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary field")
 		}
