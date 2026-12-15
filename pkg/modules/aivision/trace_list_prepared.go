@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/ingest"
@@ -131,7 +130,7 @@ func traceListFailure(id string, j traceListJob, code int, reason string) map[st
 }
 
 var traceListMetadataKeys = func() map[string]bool {
-	keys := strings.Fields("trace_id name userId session_id environment environmentSource start_time_unix_nano end_time_unix_nano duration_ms status_code span_count usage coverage costCoverage reportedUsage rootObservationId rootSelectionReason missingParentIds input_tokens output_tokens total_tokens attributes.gen_ai.span.kind attributes.gen_ai.request.model attributes.gen_ai.usage.input_tokens attributes.gen_ai.usage.output_tokens attributes.gen_ai.usage.total_tokens attributes.langfuse.trace.tags resource.attributes.ant.agent.env resource.attributes.ant.agent.scene resource.attributes.aivision.agent.id resource.attributes.aivision.space.id resource.attributes.ant.agent.product attributes.ant.username attributes.gen_ai.tool.call.name attributes.gen_ai.operation.name attributes.gen_ai.provider.name _traceTags _sceneValues _contentComplete ioPreview sourceRevision")
+	keys := strings.Fields("trace_id name userId session_id environment environmentSource start_time_unix_nano end_time_unix_nano duration_ms status_code root_status root_end_time_unix_nano root_error_marked span_count usage coverage costCoverage reportedUsage rootObservationId rootSelectionReason missingParentIds input_tokens output_tokens total_tokens attributes.gen_ai.span.kind attributes.gen_ai.request.model attributes.gen_ai.usage.input_tokens attributes.gen_ai.usage.output_tokens attributes.gen_ai.usage.total_tokens attributes.langfuse.trace.tags resource.attributes.ant.agent.env resource.attributes.ant.agent.scene resource.attributes.aivision.agent.id resource.attributes.aivision.space.id resource.attributes.ant.agent.product attributes.ant.username attributes.gen_ai.tool.call.name attributes.gen_ai.operation.name attributes.gen_ai.provider.name _traceTags _sceneValues _contentComplete ioPreview sourceRevision")
 	result := map[string]bool{}
 	for _, key := range keys {
 		result[key] = true
@@ -217,29 +216,12 @@ func validateTraceListPreparedRow(p traceListPreparedRow) error {
 				return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list metadata field: %s", key)
 			}
 		}
-		preview, ok := row["ioPreview"].(map[string]any)
-		if !ok || preview["version"] != "native-trace-preview-v1" || preview["complete"] != true {
+		if !validTraceRootEvidence(row) {
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list root evidence")
+		}
+		preview, _ := row["ioPreview"].(map[string]any)
+		if !validTracePreview(preview, row["rootObservationId"]) {
 			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list preview")
-		}
-		for _, key := range []string{"input", "output"} {
-			v, exists := preview[key]
-			if !exists {
-				return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared preview text")
-			}
-			if v != nil {
-				text, ok := v.(string)
-				if !ok || utf8.RuneCountInString(text) > 1024 {
-					return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared preview text")
-				}
-			}
-		}
-		for _, key := range []string{"inputTruncated", "outputTruncated"} {
-			if _, ok := preview[key].(bool); !ok {
-				return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared preview truncation")
-			}
-		}
-		if root, ok := preview["rootObservationId"].(string); !ok || len(root) > 255 {
-			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared preview root")
 		}
 	} else if len(p.Row) > 0 && string(p.Row) != "{}" && string(p.Row) != "null" {
 		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid ineligible prepared row")
@@ -1093,8 +1075,9 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 		maxBytes = 2 << 20
 		keyword, keywordArgs = "", nil
 	}
-	sizeSQL := "OCTET_LENGTH(" + column + ")+OCTET_LENGTH(p.preview_json)+OCTET_LENGTH(p.agent_uuid)+OCTET_LENGTH(p.space_id)+100"
-	columns := "p.agent_uuid,p.space_id," + column + ",p.preview_json"
+	rootSize, rootColumns := rootEvidenceSQL(!full)
+	sizeSQL := "OCTET_LENGTH(" + column + ")+OCTET_LENGTH(p.preview_json)+OCTET_LENGTH(p.agent_uuid)+OCTET_LENGTH(p.space_id)+100" + rootSize
+	columns := "p.agent_uuid,p.space_id," + column + ",p.preview_json" + rootColumns
 	from := " FROM " + s.readModelTable("trace_projections") + " p JOIN " + s.readModelTable("trace_sources") + " s ON s.org_id=p.org_id AND s.space_id=p.space_id AND s.trace_id=p.trace_id"
 	where := " WHERE p.org_id=? AND p.space_id=? AND p.projection_context=? AND p.semantics_version=1 AND s.source_revision=p.source_revision AND s.dirty=FALSE AND s.scope_valid=TRUE"
 	scope := []any{org, p.SpaceID, p.ProjectionContext}
@@ -1185,6 +1168,10 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 		var id, agent, space, document, preview, keys string
 		var matched bool
 		dest := []any{&id, &agent, &space, &document, &preview}
+		var rootEvidence any
+		if !full {
+			dest = append(dest, &rootEvidence)
+		}
 		var topicMask int64
 		var topicJSON string
 		if topics {
@@ -1201,7 +1188,7 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 			return err
 		}
 		item := byID[id]
-		row, err := tracePageJSON(document)
+		row, err := projectionPageRow(document, rootEvidence)
 		if err != nil || item == nil || row["trace_id"] != id {
 			continue
 		}
