@@ -208,7 +208,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch action {
-	case "list-prepare", "list-page", "list-work", "list-publish", "source-page", "page", "window", "metrics-window", "metrics-aggregate", "operation-page", "batch-snapshot", "sessions/page", "sessions/recovery", "snapshot":
+	case "list-prepare", "list-page", "list-work", "list-publish", "list-metadata", "source-page", "page", "window", "metrics-window", "metrics-aggregate", "operation-page", "batch-snapshot", "sessions/page", "sessions/recovery", "snapshot":
 		if !acquireTraceQuery(w) {
 			return
 		}
@@ -221,6 +221,12 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 	switch action {
 	case "list-prepare", "list-page", "list-work", "list-publish":
 		result, err = h.traceListPreparedAction(r, ctx, org, action)
+	case "list-metadata":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, http.MethodGet)
+			return
+		}
+		result, err = h.traceListMetadata(ctx, org, r)
 	case "source-page":
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, http.MethodGet)

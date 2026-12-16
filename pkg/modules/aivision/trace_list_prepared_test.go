@@ -837,17 +837,20 @@ func TestPreparedUnmatchedPublishesOnlyValidatedEligibilityAndRevision(t *testin
 	_, err = s.traceListPublish(context.Background(), "org", p)
 	require.ErrorContains(t, err, "invalid prepared list metadata field")
 	p.Rows[0] = row
+	// A compact miss of equal width shares the same write. An already
+	// prepared retry must not be charged again or overwritten.
+	p.Rows = append(p.Rows, traceListPreparedRow{TraceID: "def", SourceRevision: 1, Eligible: true}, traceListPreparedRow{TraceID: "f00", SourceRevision: 1, Eligible: true})
 	// The validated summary would overflow the cache. The stored envelope
-	// fits exactly and contributes to the window count without any page data.
+	// for each new miss fits exactly and contributes to the window count without any page data.
 	size := len(`{"trace_id":"abc","source_revision":1,"eligible":true,"matches":false}`)
 	mock.ExpectBegin()
 	expectProjectionMaintenance(mock, true, true)
 	mock.ExpectQuery("SELECT request_json,state,reason").
-		WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 3, 1, traceListPreparedCacheLimit-int64(size), time.Now().Unix()+900))
+		WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 4, 1, traceListPreparedCacheLimit-2*int64(size), time.Now().Unix()+900))
 	mock.ExpectQuery("SELECT r.trace_id,r.source_revision,r.prepared,s.source_revision").
-		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "revision", "prepared", "current"}).AddRow("abc", 1, false, 1))
-	mock.ExpectExec("UPDATE .*trace_list_rows.*SET prepared=TRUE").WithArgs(true, false, nil, nil, nil, size, "org", "space", id, "abc").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("UPDATE .*trace_list_jobs.*SET state").WithArgs("preparing", "", 0, 2, int64(traceListPreparedCacheLimit), sqlmock.AnyArg(), sqlmock.AnyArg(), "org", "space", id).
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "revision", "prepared", "current"}).AddRow("abc", 1, false, 1).AddRow("def", 1, false, 1).AddRow("f00", 1, true, 1))
+	mock.ExpectExec("UPDATE .*trace_list_rows.*SET prepared=TRUE.*trace_id IN").WithArgs(size, "org", "space", id, "abc", "def").WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectExec("UPDATE .*trace_list_jobs.*SET state").WithArgs("preparing", "", 0, 3, int64(traceListPreparedCacheLimit), sqlmock.AnyArg(), sqlmock.AnyArg(), "org", "space", id).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	got, err := s.traceListPublish(context.Background(), "org", p)
