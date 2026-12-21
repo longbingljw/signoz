@@ -1,16 +1,17 @@
 # Diagnosis output storage
 
 The AI Vision gateway authenticates each publisher and forwards OTLP over a
-private hop. The default `legacy` mode retains the existing single trace table.
-Existing installations stay in this mode, including new Spaces. This release
-does not migrate or filter previously stored diagnostic spans.
+private hop. This release always stores business executions and diagnosis
+results separately. One installation covers every Space under a database
+prefix. A single-table installation needs an offline migration before startup.
+Run the matching AI Vision deployment CLI to coordinate the upgrade.
 
 ## New installations
 
 1. Use an empty telemetry database and prefix, or a dedicated fresh prefix.
    Fence old provider replicas and disable admission while initializing.
    A standalone old binary cannot check the mode or the new headers.
-2. Configure `AIVISION_DIAGNOSIS_STORAGE_MODE=split` and a nonblank
+2. Configure a nonblank
    `AIVISION_DIAGNOSIS_STORAGE_KEY` distinct from `SIGNOZ_INGEST_INTERNAL_KEY`
    and `SIGNOZ_TRACE_DELETION_KEY`. The existing gateway ingest key is
    required. Keep the discovery credential internal. It grants no writes.
@@ -26,18 +27,80 @@ does not migrate or filter previously stored diagnostic spans.
    ```
 
    The provider generates a random 128-bit `installation_id` once, when
-   reserving the mode. Both modes expose it as 32 lowercase hex characters.
+   reserving the mode. Discovery returns 32 lowercase hex characters.
    SQL readers must compare the descriptor ID against the stored ID in row
    `id=1` of `<prefix>_diagnosis_storage`. A matching mode and prefix alone can
    refer to another database. Preserve the ID across restarts and consistent
    restores. Never run a restored clone and its source as independent live
    installations sharing the same ID.
 
-   The legacy descriptor names the business table for both roles. Access with
-   a missing or unconfigured discovery key returns 401. A failed storage check
+   Access without the discovery credential returns 401. A failed storage check
    returns 503. Check every replica, issuer, gateway and reader against the same
    database, prefix and mode before releasing traffic. Do not downgrade a split
    installation to a single-table binary.
+
+## Offline migration contract
+
+Use `aiv migrate diagnosis-storage --dry-run` for a managed installation.
+The data backend provides the following lower-level operations for the
+deployment driver. Calling the binary directly bypasses deployment locks,
+backup, admission checks, release selection and the maintenance window.
+Always stop writers and retention across the whole prefix and have a tested
+backup before permitting any changes.
+
+Set `OCEANBASE_DSN` or `SIGNOZ_TELEMETRYSTORE_OCEANBASE_DSN` in the
+private process environment. Select the installed prefix with `--prefix`
+(default `signoz`). The CLI passes `--managed` to inspect the adjacent
+`agentlens` and `aivision` databases for active tasks and saved selections.
+
+```sh
+signoz migrate diagnosis-storage --action probe
+signoz migrate diagnosis-storage --action scan --managed --report inventory.jsonl
+```
+
+| Action | Behavior |
+|---|---|
+| `probe` | Read only. Reports fresh, legacy, interrupted, ready or inconsistent storage. A partial prefix cannot qualify as fresh. |
+| `scan` | Read retained rows in physical-key order. Report counts, conservative copy bytes, blockers and the content digest. Inspect the state and blocker count even on exit code zero. |
+| `apply` | Requires `--run-id` (32 lowercase hex characters) and the confirmed `--plan` digest. Under an advisory lock, repeat the scan, fence the control record and checkpoint the matching installation. |
+| `resume` | Requires the same profile, run and digest. Compare remaining originals and copied versions before continuing. A change during the freeze requires investigation. |
+| `verify` | Check the available layout and both locations of mixed evidence. Supply the original run ID for a migrated installation. |
+| `rollback` | Requires the matching run ID and a second freeze. Copy live results back, including new feedback. Verify each restored key and fingerprint before dropping the split tables. A conflicting key stops recovery. |
+
+The three mutating operations acquire the same prefix-scoped advisory lock
+and verify its ownership on a dedicated connection. Before any writes, a
+refusal can return a nonzero exit status with `state=inconsistent` and
+`code=lock_unowned` when the database reports the name free despite denying
+the lock. The managed seekdb driver waits 75 seconds and retries the exact
+operation once. Repeated polling can prolong a stale allocation after restart.
+An active holder or uncertain ownership returns `code=lock_unavailable`.
+Neither response authorizes writes. Never switch lock names to bypass contention.
+
+The optional scan manifest is a new operator-only file (mode 0600). Its
+JSON Lines contain physical keys, content digests, scoped references and the
+intended disposition or reason for review. The final line contains the
+summary. Treat an incomplete file as invalid. Protect and expire it together
+with the recovery journal. No raw span bodies or saved queries are exported.
+
+Only upgrade from a trusted ingestion path which stripped caller-provided
+publisher markers and minted the internal AgentLens identity. The scanner
+checks both typed markers, record fields, task and scope agreement and source
+generations. Resolve unverifiable publications, active writers and pending
+withdrawals before proceeding. A stale saved selection is reported and
+continues to point to its original ID. The driver cannot repair an absent
+proof of publication by guessing from names or field values.
+
+The journal in `<prefix>_diagnosis_migration` and the control row protect
+implicit DDL boundaries. Each scoped trace is a separate transaction with
+its progress checkpoint. Copying retains all physical versions and original
+timestamps. Cleanup rechecks each group and removes verified output-only
+originals. It invalidates affected projections and prepared lists. Normal
+read-model workers refresh them after activation. A retained mixed trace
+keeps its original spans and a verified output copy. Nonempty span IDs in
+`<prefix>_diagnosis_mixed` exclude these exact originals from new model
+inputs. Empty span IDs reserve retired trace IDs against business reuse.
+Withdrawal checks an identical linked copy at each recorded location.
+Never restore an old snapshot over a deployment that has admitted new writes.
 
 ## Write semantics
 
@@ -77,5 +140,5 @@ Run `go test ./pkg/ingest`. Optionally set `AIVISION_DIAGNOSIS_FIXTURE` to
 AI Vision's `agentlens/tests/fixtures/diagnosis_storage/v1.json` for the pinned
 cross-repository cases. Use dedicated disposable MySQL-compatible test databases
 only. With `SIGNOZ_TEST_SEEKDB_DSN` or `SIGNOZ_TEST_OCEANBASE_DSN`, run
-`go test -count=1 -run TestDiagnosisStorageDB ./pkg/ingest`. These tests
+`go test -count=1 -timeout 25m -run 'TestDiagnosisStorageDB|TestDiagnosisMigration|TestTraceDeletionOceanBaseAndSeekDB' ./pkg/ingest`. These tests
 create and drop tables under temporary per-test prefixes.
