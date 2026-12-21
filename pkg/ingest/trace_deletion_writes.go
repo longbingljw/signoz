@@ -36,8 +36,12 @@ func parseDeletionEvidence(resource map[string]any, attr any) ([]traceDeletionSo
 	if !ok || raw == "" {
 		return nil, nil
 	}
+	return decodeDeletionSourceRefs(raw)
+}
+
+func decodeDeletionSourceRefs(raw string) ([]traceDeletionSource, error) {
 	var refs []traceDeletionSource
-	if err = json.Unmarshal([]byte(raw), &refs); err != nil {
+	if err := json.Unmarshal([]byte(raw), &refs); err != nil {
 		return nil, errTraceDeletionInvalid
 	}
 	if len(refs) > 1000 {
@@ -120,18 +124,18 @@ func compareDeletionAgents(a, b deletionAgent) int {
 	return strings.Compare(a.Agent, b.Agent)
 }
 
-func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows [][]any, native bool, configuredOrg string) ([][]any, error) {
-	writes, err := parseTraceDeletionWrites(rows, native, configuredOrg)
+func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, batch writeBatch, native bool, configuredOrg string) (writeBatch, error) {
+	writes, err := parseTraceDeletionWrites(append(batch.rows, batch.outputs...), native, configuredOrg)
 	if err != nil {
-		return nil, err
+		return writeBatch{}, err
 	}
 	var agents []deletionAgent
 	var keys []traceSourceKey
-	for _, write := range writes {
+	for i, write := range writes {
 		if write.agent.valid() {
 			agents = append(agents, write.agent)
 		}
-		if acceptsTraceDeletionID(write.trace.TraceID) {
+		if i < len(batch.rows) && acceptsTraceDeletionID(write.trace.TraceID) {
 			keys = append(keys, write.trace)
 		}
 		if write.unprovenTarget != "" {
@@ -146,21 +150,21 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 	for _, agent := range slices.Compact(agents) {
 		gate, err := s.lockGate(ctx, tx, agent)
 		if err != nil {
-			return nil, err
+			return writeBatch{}, err
 		}
 		if gate != "" {
-			return nil, errTraceDeletionBusy
+			return writeBatch{}, errTraceDeletionBusy
 		}
 	}
 	slices.SortFunc(keys, compareSourceKeys)
 	keys = slices.Compact(keys)
 	state, err := s.lockTraceKeys(ctx, tx, keys)
 	if err != nil {
-		return nil, err
+		return writeBatch{}, err
 	}
 	markers, err := s.readTraceMarkers(ctx, tx, keys)
 	if err != nil {
-		return nil, err
+		return writeBatch{}, err
 	}
 	var unseen []traceSourceKey
 	for _, key := range keys {
@@ -170,20 +174,23 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 	}
 	retained, err := s.retainedTraceKeys(ctx, tx, unseen)
 	if err != nil {
-		return nil, err
+		return writeBatch{}, err
 	}
 	touched := map[traceSourceKey]bool{}
-	live := make([][]any, 0, len(rows))
-	accepted := make([]traceDeletionWrite, 0, len(rows))
-	for _, write := range writes {
+	live := writeBatch{rows: make([][]any, 0, len(batch.rows)), outputs: make([][]any, 0, len(batch.outputs))}
+	accepted := make([]traceDeletionWrite, 0, len(writes))
+	for i, write := range writes {
 		owner, linked := state[write.trace]
-		if !linked {
-			live = append(live, write.row)
-			continue
-		}
-		marked := markers[write.trace]
-		if marked[write.agent.Agent] || write.agent.Agent == "" && len(marked) > 0 {
-			continue
+		output := i >= len(batch.rows)
+		if !output {
+			if !linked {
+				live.rows = append(live.rows, write.row)
+				continue
+			}
+			marked := markers[write.trace]
+			if marked[write.agent.Agent] || write.agent.Agent == "" && len(marked) > 0 {
+				continue
+			}
 		}
 		if write.unprovenTarget != "" {
 			key := traceSourceKey{write.trace.OrgID, write.trace.SpaceID, write.unprovenTarget}
@@ -193,10 +200,10 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 			for _, agent := range state[key].Owners {
 				gate, err := s.readGate(ctx, tx, deletionAgent{key.OrgID, key.SpaceID, agent})
 				if err != nil {
-					return nil, err
+					return writeBatch{}, err
 				}
 				if gate != "" {
-					return nil, errTraceDeletionBusy
+					return writeBatch{}, errTraceDeletionBusy
 				}
 			}
 		}
@@ -211,12 +218,19 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 		if stale {
 			continue
 		}
+		// Output IDs are independent of business trace IDs, even on a
+		// collision. They carry evidence links, never source ownership.
+		if output {
+			accepted = append(accepted, write)
+			live.outputs = append(live.outputs, write.row)
+			continue
+		}
 		changes := owner.SourceID == "" || native && !owner.Native || write.agent.Agent != "" && !slices.Contains(owner.Owners, write.agent.Agent) || !owner.Incomplete && (write.agent.Agent == "" || owner.Epoch != s.epoch || s.epoch == "")
 		if changes {
 			if owner.SourceID == "" {
 				owner.SourceID, err = newDeletionSourceID()
 				if err != nil {
-					return nil, err
+					return writeBatch{}, err
 				}
 				owner.Epoch = s.epoch
 				owner.Incomplete = retained[write.trace]
@@ -229,7 +243,7 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 			touched[write.trace] = true
 		}
 		accepted = append(accepted, write)
-		live = append(live, write.row)
+		live.rows = append(live.rows, write.row)
 	}
 	updated := make([]traceSourceKey, 0, len(touched))
 	for _, key := range keys {
@@ -238,12 +252,12 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 		}
 	}
 	if err = s.saveTraceOwnershipBatch(ctx, tx, updated, state); err != nil {
-		return nil, err
+		return writeBatch{}, err
 	}
 	for _, write := range accepted {
 		if len(write.refs) > 0 {
 			if err = s.linkEvidence(ctx, tx, write); err != nil {
-				return nil, err
+				return writeBatch{}, err
 			}
 		}
 	}

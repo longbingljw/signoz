@@ -90,6 +90,7 @@ type traceDeletionStore struct {
 	prefix        string
 	epoch         string
 	configuredOrg string
+	split         bool
 }
 
 func newTraceDeletionStore(db *sql.DB, prefix, configuredOrg string) traceDeletionStore {
@@ -632,8 +633,10 @@ func (s traceDeletionStore) transition(ctx context.Context, tx *sql.Tx, op strin
 			return result, err
 		}
 		artifactKeys := make([]traceSourceKey, 0, len(artifacts))
-		for _, artifact := range artifacts {
-			artifactKeys = append(artifactKeys, artifact.trace)
+		if !s.split {
+			for _, artifact := range artifacts {
+				artifactKeys = append(artifactKeys, artifact.trace)
+			}
 		}
 		selected, err := s.selectOwned(ctx, tx, in.deletionAgent, command.TraceIDs, artifactKeys)
 		if err != nil {

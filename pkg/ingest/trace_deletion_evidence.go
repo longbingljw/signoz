@@ -67,7 +67,7 @@ func (s traceDeletionStore) purgeEvidence(ctx context.Context, tx *sql.Tx, artif
 		if err != nil {
 			return err
 		}
-		if purged {
+		if purged && !s.split {
 			changed = append(changed, artifact.trace)
 		}
 	}
@@ -112,9 +112,16 @@ func (s traceDeletionStore) purgeEvidenceSpan(ctx context.Context, tx *sql.Tx, a
 	values := []any{key.OrgID, key.SpaceID, key.TraceID, key.OrgID, key.SpaceID, key.TraceID, artifact.span}
 	// A regular span can replace a derived span at the same storage key.
 	// The current scoped row must still have verified matching lineage.
+	table := s.table("traces")
+	if s.split {
+		table = diagnosisOutputsTable(s.prefix)
+	}
 	var attrs, resource string
-	err := tx.QueryRowContext(ctx, "SELECT attributes,resource_attributes FROM "+s.table("traces")+" WHERE "+storedEvidenceSpanWhere+" FOR UPDATE", values...).Scan(&attrs, &resource)
+	err := tx.QueryRowContext(ctx, "SELECT attributes,resource_attributes FROM "+table+" WHERE "+storedEvidenceSpanWhere+" FOR UPDATE", values...).Scan(&attrs, &resource)
 	if errors.Is(err, sql.ErrNoRows) {
+		if s.split {
+			return false, errTraceNotDeletable
+		}
 		return false, nil
 	}
 	if err != nil {
@@ -129,12 +136,15 @@ func (s traceDeletionStore) purgeEvidenceSpan(ctx context.Context, tx *sql.Tx, a
 		return false, err
 	}
 	if !slices.ContainsFunc(refs, func(ref traceDeletionSource) bool { return targets[ref] }) {
+		if s.split {
+			return false, errTraceNotDeletable
+		}
 		return false, nil
 	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM "+s.table("traces")+" WHERE "+storedEvidenceSpanWhere, values...); err != nil {
+	if _, err = tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE "+storedEvidenceSpanWhere, values...); err != nil {
 		return false, err
 	}
-	if emitter, ok := res[trustedDeletionAgent].(string); ok && emitter != "" {
+	if emitter, ok := res[trustedDeletionAgent].(string); !s.split && ok && emitter != "" {
 		mediaArgs := []any{key.OrgID, key.SpaceID, key.TraceID, artifact.span, emitter}
 		if _, err = tx.ExecContext(ctx, "INSERT INTO "+s.table(evidenceMediaDeletionTable)+" (org_id,space_id,trace_id,span_id,agent_id) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE agent_id=VALUES(agent_id)", mediaArgs...); err != nil {
 			return false, err
