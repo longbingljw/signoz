@@ -90,7 +90,6 @@ type traceDeletionStore struct {
 	prefix        string
 	epoch         string
 	configuredOrg string
-	split         bool
 }
 
 func newTraceDeletionStore(db *sql.DB, prefix, configuredOrg string) traceDeletionStore {
@@ -371,6 +370,24 @@ func (s traceDeletionStore) selectOwned(ctx context.Context, tx *sql.Tx, a delet
 			return nil, errTraceNotDeletable
 		}
 	}
+	// Directly removing a mixed trace must not leave its copied evidence
+	// behind. A source deletion already covering that evidence is safe.
+	locations, err := s.migratedLocations(ctx, tx, owned)
+	if err != nil {
+		return nil, err
+	}
+	if len(locations) != 0 {
+		linked, err := s.linkedTraceArtifacts(ctx, tx, result)
+		if err != nil {
+			return nil, err
+		}
+		for _, artifact := range linked {
+			delete(locations, artifact)
+		}
+		if len(locations) != 0 {
+			return nil, errTraceNotDeletable
+		}
+	}
 	if err = s.verifyStoredOwners(ctx, tx, owned, []string{a.Agent}); err != nil {
 		return nil, err
 	}
@@ -429,6 +446,13 @@ func (s traceDeletionStore) resolve(ctx context.Context, tx *sql.Tx, input trace
 	result := traceDeletionResult{Phase: "open", Sources: []traceDeletionSource{}}
 	for _, id := range input.TraceIDs {
 		key := traceSourceKey{input.Org, input.Space, id}
+		retired, err := s.mixedLocation(ctx, tx, traceEvidenceArtifact{trace: key})
+		if err != nil {
+			return result, err
+		}
+		if retired {
+			continue
+		}
 		ownership, err := s.readOwnership(ctx, tx, key, false)
 		if err != nil {
 			return result, err
@@ -633,8 +657,12 @@ func (s traceDeletionStore) transition(ctx context.Context, tx *sql.Tx, op strin
 			return result, err
 		}
 		artifactKeys := make([]traceSourceKey, 0, len(artifacts))
-		if !s.split {
-			for _, artifact := range artifacts {
+		for _, artifact := range artifacts {
+			mixed, err := s.mixedLocation(ctx, tx, artifact)
+			if err != nil {
+				return result, err
+			}
+			if mixed {
 				artifactKeys = append(artifactKeys, artifact.trace)
 			}
 		}

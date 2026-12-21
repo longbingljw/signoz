@@ -162,6 +162,11 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, batch
 	if err != nil {
 		return writeBatch{}, err
 	}
+	if native && len(batch.rows) > 0 {
+		if err := s.guardMigratedKeys(ctx, tx, keys, writes[:len(batch.rows)]); err != nil {
+			return writeBatch{}, err
+		}
+	}
 	markers, err := s.readTraceMarkers(ctx, tx, keys)
 	if err != nil {
 		return writeBatch{}, err
@@ -340,3 +345,43 @@ func RepairTraceProjectionRevisionFloors(ctx context.Context, tx *sql.Tx, prefix
 
 func IsTraceDeletionBusy(err error) bool  { return errors.Is(err, errTraceDeletionBusy) }
 func IsDeletedTraceReplay(err error) bool { return errors.Is(err, errDeletedTraceReplay) }
+
+// A fixed selection that once targeted a diagnostic trace must never acquire
+// a different meaning because an incoming span reused that trace ID. Mixed
+// traces reserve only the original evidence keys.
+func (s traceDeletionStore) guardMigratedKeys(ctx context.Context, tx *sql.Tx, keys []traceSourceKey, writes []traceDeletionWrite) error {
+	reserved, err := s.migratedLocations(ctx, tx, keys)
+	if err != nil {
+		return err
+	}
+	for _, w := range writes {
+		if reserved[traceEvidenceArtifact{w.trace, ""}] || reserved[traceEvidenceArtifact{w.trace, w.span}] {
+			return errDiagnosisConflict
+		}
+	}
+	return nil
+}
+
+func (s traceDeletionStore) migratedLocations(ctx context.Context, tx *sql.Tx, keys []traceSourceKey) (map[traceEvidenceArtifact]bool, error) {
+	reserved := map[traceEvidenceArtifact]bool{}
+	for start := 0; start < len(keys); start += traceCoordinationBatchSize {
+		predicate, args := traceKeysSQL(keys[start:min(len(keys), start+traceCoordinationBatchSize)])
+		rows, err := tx.QueryContext(ctx, "SELECT org_id,space_id,trace_id,span_id FROM "+s.table("diagnosis_mixed")+" WHERE "+predicate, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var a traceEvidenceArtifact
+			if err := rows.Scan(&a.trace.OrgID, &a.trace.SpaceID, &a.trace.TraceID, &a.span); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			reserved[a] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return reserved, nil
+}

@@ -82,6 +82,12 @@ func TestDiagnosisStorageContract(t *testing.T) {
 					require.NoError(t, span.Attributes().FromRaw(raw.Attrs))
 				}
 			}
+			if tc.Mode == diagnosisLegacy {
+				t.Setenv("AIVISION_DIAGNOSIS_STORAGE_MODE", tc.Mode)
+				_, _, err := configuredDiagnosisStorage("signoz", "ingest")
+				require.Error(t, err)
+				return
+			}
 			ep := endpoint{storage: diagnosisStorage{Mode: tc.Mode}}
 			require.Positive(t, tc.Repeat)
 			for range tc.Repeat {
@@ -105,15 +111,15 @@ func TestDiagnosisStorageAuthenticationAndMode(t *testing.T) {
 	t.Setenv("SIGNOZ_TRACE_DELETION_KEY", "delete")
 	t.Setenv("AIVISION_DIAGNOSIS_STORAGE_KEY", "")
 	t.Setenv("AIVISION_DIAGNOSIS_STORAGE_MODE", "")
-	storage, _, err := configuredDiagnosisStorage("custom", "ingest")
+	_, _, err := configuredDiagnosisStorage("custom", "ingest")
+	require.Error(t, err)
+	t.Setenv("AIVISION_DIAGNOSIS_STORAGE_KEY", "discovery")
+	defaults, _, err := configuredDiagnosisStorage("custom", "ingest")
 	require.NoError(t, err)
-	require.Equal(t, diagnosisStorage{SchemaVersion: 1, Mode: "legacy", Prefix: "custom", BusinessTable: "custom_traces", ResultTable: "custom_traces"}, storage)
-	legacy := endpoint{storage: storage}
-	req := httptest.NewRequest(http.MethodPost, "/v1/traces", nil)
-	req.Header.Set(diagnosisModeHeader, "")
-	require.True(t, legacy.acceptsDiagnosisMode(req))
-	req.Header.Set(diagnosisModeHeader, "split")
-	require.False(t, legacy.acceptsDiagnosisMode(req))
+	require.Equal(t, splitStorage("custom"), defaults)
+	t.Setenv("AIVISION_DIAGNOSIS_STORAGE_MODE", "legacy")
+	_, _, err = configuredDiagnosisStorage("custom", "ingest")
+	require.Error(t, err)
 	t.Setenv("AIVISION_DIAGNOSIS_STORAGE_MODE", "unknown")
 	_, _, err = configuredDiagnosisStorage("custom", "ingest")
 	require.Error(t, err)
@@ -159,7 +165,7 @@ func TestDiagnosisStorageRejectsInvalidIdentity(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		storage := diagnosisStorage{Mode: diagnosisSplit, SchemaVersion: 1, Prefix: "test"}
-		mock.ExpectExec("CREATE TABLE IF NOT EXISTS").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery("SELECT COUNT.*information_schema.TABLES").WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(1))
 		mock.ExpectQuery("SELECT storage_mode,schema_version,ready,installation_id").WillReturnRows(sqlmock.NewRows([]string{"storage_mode", "schema_version", "ready", "installation_id"}).AddRow("split", 1, true, id))
 		require.ErrorContains(t, storage.initialize(context.Background(), db), "installation ID")
 		require.NoError(t, mock.ExpectationsWereMet())

@@ -143,10 +143,6 @@ func validDiagnosisSpan(span ptrace.Span, resource pcommon.Map) bool {
 // flattening and route each group solely by its verified resource identity.
 // Avoid copying the common homogeneous batch, especially large business spans.
 func (ep *endpoint) traceBatch(traces ptrace.Traces) (writeBatch, error) {
-	if ep.storage.Mode != diagnosisSplit {
-		rows, err := buildSpanRows(traces, ep.cfg.OrgID)
-		return writeBatch{rows: rows}, err
-	}
 	resources := traces.ResourceSpans()
 	publishers := make([]bool, resources.Len())
 	count := 0
@@ -234,16 +230,13 @@ func insertDiagnosisOutputs(ctx context.Context, tx *sql.Tx, prefix string, outp
 
 func (ep *endpoint) acceptsDiagnosisMode(r *http.Request) bool {
 	headers := r.Header.Values(diagnosisModeHeader)
-	if ep.storage.Mode == diagnosisSplit {
-		return len(headers) == 1 && headers[0] == diagnosisSplit
-	}
-	return len(headers) == 0 || len(headers) == 1 && (headers[0] == "" || headers[0] == diagnosisLegacy)
+	return len(headers) == 1 && headers[0] == diagnosisSplit
 }
 
 func (ep *endpoint) writeTraces(ctx context.Context, batch writeBatch) error {
 	for attempt := 0; ; attempt++ {
 		err := ep.insertBatch(ctx, ep.tracesTable, spanInsertColumns, spanUpsert, batch)
-		if err == nil || ep.storage.Mode != diagnosisSplit || attempt >= 2 || !retryableStorageError(err) {
+		if err == nil || attempt >= 2 || !retryableStorageError(err) {
 			return err
 		}
 		select {

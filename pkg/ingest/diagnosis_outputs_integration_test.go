@@ -81,7 +81,11 @@ func TestDiagnosisStorageDB(t *testing.T) {
 			_, result := appendDiagnosisFixture(traces, true, 2)
 			sourceID := traceIDString(src.TraceID())
 			outputID := traceIDString(result.TraceID())
-			require.Equal(t, 400, f.postOTLP("/v1/traces", traces).Code)
+			unversioned := httptest.NewRequest(http.MethodPost, "/v1/traces", nil)
+			unversioned.Header.Set(internalKeyHeader, "fixture-ingest")
+			rejected := httptest.NewRecorder()
+			f.router.ServeHTTP(rejected, unversioned)
+			require.Equal(t, 400, rejected.Code)
 			postSplit(t, f, traces, 200)
 			postSplit(t, f, traces, 200)
 			for _, table := range []string{"traces", "trace_sources"} {
@@ -180,9 +184,8 @@ func TestDiagnosisStorageDB(t *testing.T) {
 			require.NoError(t, err)
 			require.Error(t, restored.initialize(ctx, f.db))
 			t.Setenv("AIVISION_DIAGNOSIS_STORAGE_MODE", diagnosisLegacy)
-			legacy, _, err := configuredDiagnosisStorage(restored.Prefix, "fixture-ingest")
-			require.NoError(t, err)
-			require.Error(t, legacy.initialize(ctx, f.db))
+			_, _, err = configuredDiagnosisStorage(restored.Prefix, "fixture-ingest")
+			require.Error(t, err)
 			t.Setenv("AIVISION_DIAGNOSIS_STORAGE_MODE", diagnosisSplit)
 			_, err = f.db.Exec("DROP TABLE " + diagnosisOutputsTable(f.prefix))
 			require.NoError(t, err)
@@ -194,68 +197,11 @@ func TestDiagnosisStorageDB(t *testing.T) {
 	}
 }
 
-func TestDiagnosisStorageDBLegacy(t *testing.T) {
-	for _, env := range []string{"SIGNOZ_TEST_SEEKDB_DSN", "SIGNOZ_TEST_OCEANBASE_DSN"} {
-		t.Run(env, func(t *testing.T) {
-			dsn := os.Getenv(env)
-			if dsn == "" {
-				t.Skip("set dedicated engine test DSN")
-			}
-			t.Setenv("AIVISION_DIAGNOSIS_STORAGE_MODE", "")
-			t.Setenv("AIVISION_DIAGNOSIS_STORAGE_KEY", "discovery-only")
-			f := newDeletionFixture(t, dsn, true)
-			ctx := context.Background()
-			legacy, _, err := configuredDiagnosisStorage(f.prefix, "fixture-ingest")
-			require.NoError(t, err)
-			var oldID string
-			require.NoError(t, f.db.QueryRow("SELECT installation_id FROM "+tableName(f.prefix, "diagnosis_storage")+" WHERE id=1").Scan(&oldID))
-			split := diagnosisStorage{SchemaVersion: 1, Mode: diagnosisSplit, Prefix: f.prefix, BusinessTable: f.prefix + "_traces", ResultTable: f.prefix + "_diagnosis_outputs"}
-			require.Error(t, split.initialize(ctx, f.db))
-			// Simulate upgrading an installation that predates the mode
-			// record, with an unused shadow table and existing raw storage.
-			_, err = f.db.Exec("DROP TABLE " + tableName(f.prefix, "diagnosis_storage"))
-			require.NoError(t, err)
-			_, err = f.db.Exec("CREATE TABLE " + diagnosisOutputsTable(f.prefix) + " LIKE " + spansTable(f.prefix))
-			require.NoError(t, err)
-			require.Error(t, split.initialize(ctx, f.db))
-			require.NoError(t, legacy.initialize(ctx, f.db))
-			require.NoError(t, legacy.initialize(ctx, f.db))
-			// Restore an empty legacy instance with a spare output table. An
-			// empty source does not permit changing its established mode.
-			restored := restoreDiagnosisStorage(t, f, diagnosisLegacy)
-			require.Regexp(t, "^[0-9a-f]{32}$", legacy.InstallationID)
-			require.NotEqual(t, oldID, legacy.InstallationID)
-			require.Equal(t, legacy.InstallationID, restored.InstallationID)
-			var savedMode string
-			require.NoError(t, f.db.QueryRow("SELECT storage_mode FROM "+tableName(restored.Prefix, "diagnosis_storage")+" WHERE id=1").Scan(&savedMode))
-			require.Equal(t, diagnosisLegacy, savedMode)
-			var rows int
-			require.NoError(t, f.db.QueryRow("SELECT COUNT(*) FROM "+spansTable(restored.Prefix)).Scan(&rows))
-			require.Zero(t, rows)
-			td := ptrace.NewTraces()
-			appendDiagnosisFixture(td, false, 1)
-			appendDiagnosisFixture(td, true, 2)
-			require.Equal(t, 200, f.postOTLP("/v1/traces", td).Code)
-			var count int
-			require.NoError(t, f.db.QueryRow("SELECT COUNT(*) FROM "+spansTable(f.prefix)).Scan(&count))
-			require.Equal(t, 2, count)
-			require.NoError(t, f.db.QueryRow("SELECT COUNT(*) FROM "+diagnosisOutputsTable(f.prefix)).Scan(&count))
-			require.Zero(t, count)
-			_, err = f.db.Exec("UPDATE " + tableName(f.prefix, "diagnosis_storage") + " SET schema_version=2")
-			require.NoError(t, err)
-			require.Error(t, legacy.initialize(ctx, f.db))
-		})
-	}
-}
-
-// Simulate a quiesced, logical backup of the ingest namespace. The copy
-// lives under the fixture's cleanup prefix. Read-model workers rebuild their
-// own derived tables. Explicit columns avoid assigning generated trace fields.
 func restoreDiagnosisStorage(t *testing.T, f deletionFixture, mode string) diagnosisStorage {
 	t.Helper()
 	copyPrefix := f.prefix + "_copy"
 	require.Regexp(t, tablePrefixPattern, copyPrefix)
-	for _, suffix := range []string{"diagnosis_storage", "traces", "diagnosis_outputs", "logs", "metric_samples", "trace_media", "trace_media_quota", "trace_media_original",
+	for _, suffix := range []string{"diagnosis_storage", "diagnosis_mixed", "traces", "diagnosis_outputs", "logs", "metric_samples", "trace_media", "trace_media_quota", "trace_media_original",
 		agentDeletionTable, writerDeletionTable, ownershipDeletionTable, commandDeletionTable, markerDeletionTable, evidenceDeletionTable, evidenceMediaDeletionTable} {
 		from, to := tableName(f.prefix, suffix), tableName(copyPrefix, suffix)
 		_, err := f.db.Exec("CREATE TABLE " + to + " LIKE " + from)

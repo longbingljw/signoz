@@ -97,13 +97,13 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 	if !tablePrefixPattern.MatchString(cfg.TablePrefix) {
 		return fmt.Errorf("ingest table_prefix %q must match %s", cfg.TablePrefix, tablePrefixPattern.String())
 	}
-	storage, key, err := configuredDiagnosisStorage(cfg.TablePrefix, cfg.InternalKey)
-	if err != nil {
-		return err
-	}
 	if cfg.InternalKey == "" {
 		logger.Warn("otlp ingest endpoint disabled: internal key not configured")
 		return nil
+	}
+	storage, key, err := configuredDiagnosisStorage(cfg.TablePrefix, cfg.InternalKey)
+	if err != nil {
+		return err
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = defaultMaxBodyBytes
@@ -140,7 +140,6 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 	}
 	initCancel()
 	traceDeletion := newTraceDeletionStore(db, cfg.TablePrefix, cfg.OrgID)
-	traceDeletion.split = storage.Mode == diagnosisSplit
 	ep := &endpoint{
 		storage:          storage,
 		diagnosisKey:     key,

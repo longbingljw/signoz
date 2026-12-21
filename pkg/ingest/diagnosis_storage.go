@@ -37,35 +37,45 @@ type diagnosisStorage struct {
 func diagnosisOutputsTable(prefix string) string { return tableName(prefix, "diagnosis_outputs") }
 
 func configuredDiagnosisStorage(prefix, internalKey string) (diagnosisStorage, string, error) {
-	mode := os.Getenv("AIVISION_DIAGNOSIS_STORAGE_MODE")
+	if mode := os.Getenv("AIVISION_DIAGNOSIS_STORAGE_MODE"); mode != "" && mode != diagnosisSplit {
+		return diagnosisStorage{}, "", errors.New("legacy diagnosis storage requires offline migration")
+	}
 	key := os.Getenv("AIVISION_DIAGNOSIS_STORAGE_KEY")
-	if mode == "" {
-		mode = diagnosisLegacy
-	}
-	if mode != diagnosisLegacy && mode != diagnosisSplit {
-		return diagnosisStorage{}, "", errors.New("unsupported diagnosis storage mode")
-	}
-	if mode == diagnosisSplit && (strings.TrimSpace(key) == "" || strings.TrimSpace(internalKey) == "") {
+	if strings.TrimSpace(key) == "" || strings.TrimSpace(internalKey) == "" {
 		return diagnosisStorage{}, "", errors.New("split storage requires discovery and ingestion credentials")
 	}
 	if key != "" && (key == internalKey || key == os.Getenv("SIGNOZ_TRACE_DELETION_KEY") || strings.TrimSpace(key) != key) {
 		return diagnosisStorage{}, "", errors.New("diagnosis discovery requires a distinct credential")
 	}
-	storage := diagnosisStorage{
-		SchemaVersion: diagnosisSchemaVersion, Mode: mode, Prefix: prefix,
-		BusinessTable: prefix + "_traces", ResultTable: prefix + "_traces",
+	return splitStorage(prefix), key, nil
+}
+
+func splitStorage(prefix string) diagnosisStorage {
+	return diagnosisStorage{
+		SchemaVersion: diagnosisSchemaVersion, Mode: diagnosisSplit, Prefix: prefix,
+		BusinessTable: prefix + "_traces", ResultTable: prefix + "_diagnosis_outputs",
 	}
-	if mode == diagnosisSplit {
-		storage.ResultTable = prefix + "_diagnosis_outputs"
-	}
-	return storage, key, nil
+}
+
+const controlDDL = "CREATE TABLE IF NOT EXISTS %s (id TINYINT NOT NULL PRIMARY KEY, installation_id CHAR(32) NOT NULL, storage_mode VARCHAR(16) NOT NULL, schema_version INT NOT NULL, ready BOOLEAN NOT NULL DEFAULT FALSE) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+
+// Only migrated traces have entries. A missing physical key can never turn a
+// same-named user span into diagnostic evidence.
+const mixedDDL = "CREATE TABLE IF NOT EXISTS %s (org_id VARCHAR(255) NOT NULL, space_id VARCHAR(255) NOT NULL, trace_id VARCHAR(32) NOT NULL, span_id VARCHAR(16) NOT NULL, PRIMARY KEY(org_id,space_id,trace_id,span_id)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+
+func (s diagnosisStorage) ensureLocations(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, fmt.Sprintf(mixedDDL, tableName(s.Prefix, "diagnosis_mixed")))
+	return err
 }
 
 // A partial restore of the ownership or withdrawal tables may allow stale
 // writes. Check the entire ingest namespace before reserving or resuming it.
-func (s diagnosisStorage) checkTables(ctx context.Context, db *sql.DB, fresh bool) error {
+func (s diagnosisStorage) checkTables(ctx context.Context, db *sql.DB, fresh, phaseOne bool) error {
 	suffixes := []string{"traces", "diagnosis_outputs", "logs", "metric_samples", "trace_media", "trace_media_quota", "trace_media_original",
 		agentDeletionTable, writerDeletionTable, ownershipDeletionTable, commandDeletionTable, markerDeletionTable, evidenceDeletionTable, evidenceMediaDeletionTable}
+	if fresh || !phaseOne {
+		suffixes = append(suffixes, "diagnosis_mixed")
+	}
 	names := make([]any, len(suffixes))
 	for i, suffix := range suffixes {
 		names[i] = strings.ToLower(s.Prefix + "_" + suffix)
@@ -94,12 +104,22 @@ func (s diagnosisStorage) checkTables(ctx context.Context, db *sql.DB, fresh boo
 // so check the raw ingest and deletion namespace before creating any of its DDL.
 func (s *diagnosisStorage) initialize(ctx context.Context, db *sql.DB) error {
 	control := tableName(s.Prefix, "diagnosis_storage")
-	_, err := db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+control+` (
- id TINYINT NOT NULL PRIMARY KEY, installation_id CHAR(32) NOT NULL, storage_mode VARCHAR(16) NOT NULL,
- schema_version INT NOT NULL, ready BOOLEAN NOT NULL DEFAULT FALSE
- ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`)
+	if s.Mode != diagnosisSplit {
+		return errors.New("unsupported diagnosis storage layout")
+	}
+	m := storageMigration{db: db, prefix: s.Prefix}
+	hasControl, err := m.exists(ctx, "diagnosis_storage")
 	if err != nil {
-		return fmt.Errorf("ensure diagnosis storage control: %w", err)
+		return err
+	}
+	if !hasControl {
+		// Leave pre-marker installations intact for the offline scanner.
+		if err := s.checkTables(ctx, db, true, false); err != nil {
+			return err
+		}
+		if _, err := db.ExecContext(ctx, fmt.Sprintf(controlDDL, control)); err != nil {
+			return fmt.Errorf("ensure diagnosis storage control: %w", err)
+		}
 	}
 	var mode, installationID string
 	var version int
@@ -107,24 +127,11 @@ func (s *diagnosisStorage) initialize(ctx context.Context, db *sql.DB) error {
 	err = db.QueryRowContext(ctx, "SELECT storage_mode,schema_version,ready,installation_id FROM "+control+" WHERE id=1").Scan(&mode, &version, &ready, &installationID)
 	first := errors.Is(err, sql.ErrNoRows)
 	if first {
-		if s.InstallationID != "" {
+		if hasControl || s.InstallationID != "" {
 			return errors.New("diagnosis storage control record missing")
 		}
-		if s.Mode == diagnosisSplit {
-			if err := s.checkTables(ctx, db, true); err != nil {
-				return err
-			}
-		} else {
-			// Never reinterpret a split installation that lost its control
-			// record as legacy. A legacy install can have an unused table.
-			marked, err := schemaObjectExists(ctx, db, `SELECT COUNT(*) FROM information_schema.STATISTICS
- WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND INDEX_NAME='idx_diagnosis_scope_time'`, s.Prefix+"_diagnosis_outputs")
-			if err != nil {
-				return err
-			}
-			if marked {
-				return errors.New("diagnosis storage control record missing")
-			}
+		if err := s.checkTables(ctx, db, true, false); err != nil {
+			return err
 		}
 		// Different databases may use identical table names. Bind discovery
 		// and SQL readers to one installation, including after a restore.
@@ -133,7 +140,7 @@ func (s *diagnosisStorage) initialize(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("generate diagnosis installation ID: %w", err)
 		}
 		installationID = hex.EncodeToString(id[:])
-		if _, err := db.ExecContext(ctx, "INSERT INTO "+control+" (id,storage_mode,schema_version,installation_id,ready) VALUES (1,?,?,?,?)", s.Mode, s.SchemaVersion, installationID, s.Mode == diagnosisLegacy); err != nil {
+		if _, err := db.ExecContext(ctx, "INSERT INTO "+control+" (id,storage_mode,schema_version,installation_id,ready) VALUES (1,?,?,?,?)", s.Mode, s.SchemaVersion, installationID, false); err != nil {
 			return fmt.Errorf("reserve diagnosis storage mode: %w", err)
 		}
 	} else if err != nil {
@@ -145,7 +152,21 @@ func (s *diagnosisStorage) initialize(ctx context.Context, db *sql.DB) error {
 		return errors.New("invalid or changed diagnosis installation ID")
 	}
 	s.InstallationID = installationID
-	if !first && s.Mode == diagnosisSplit {
+	// A phase 1 split installation cannot have migrated copies. Only that
+	// layout and a fresh install may initialize an empty locations table.
+	journal, err := m.exists(ctx, "diagnosis_migration")
+	if err != nil {
+		return err
+	}
+	if journal {
+		var complete int
+		if err := db.QueryRowContext(ctx, "SELECT 1 FROM "+tableName(s.Prefix, "diagnosis_migration")+" WHERE id=1 AND stage='done' AND installation_id=?", s.InstallationID).Scan(&complete); err != nil {
+			return errors.New("incomplete or mismatched diagnosis migration")
+		}
+	} else if err := s.ensureLocations(ctx, db); err != nil {
+		return err
+	}
+	if !first {
 		// A missing table may mean data loss. Do not recreate it on restart.
 		return s.validate(ctx, db)
 	}
@@ -155,20 +176,18 @@ func (s *diagnosisStorage) initialize(ctx context.Context, db *sql.DB) error {
 	if err := ensureTraceDeletionSchema(ctx, db, s.Prefix); err != nil {
 		return err
 	}
-	if first && s.Mode == diagnosisSplit {
-		if _, err := db.ExecContext(ctx, fmt.Sprintf(diagnosisTableDDL, diagnosisOutputsTable(s.Prefix))); err != nil {
-			return fmt.Errorf("create diagnosis outputs: %w", err)
-		}
-		if err := s.validate(ctx, db); err != nil {
-			return err
-		}
-		result, err := db.ExecContext(ctx, "UPDATE "+control+" SET ready=TRUE WHERE id=1 AND schema_version=? AND storage_mode=? AND installation_id=?", s.SchemaVersion, s.Mode, s.InstallationID)
-		if err != nil {
-			return err
-		}
-		if n, err := result.RowsAffected(); err != nil || n != 1 {
-			return errors.New("diagnosis storage reservation lost")
-		}
+	if _, err := db.ExecContext(ctx, fmt.Sprintf(diagnosisTableDDL, diagnosisOutputsTable(s.Prefix))); err != nil {
+		return fmt.Errorf("create diagnosis outputs: %w", err)
+	}
+	if err := s.validate(ctx, db); err != nil {
+		return err
+	}
+	result, err := db.ExecContext(ctx, "UPDATE "+control+" SET ready=TRUE WHERE id=1 AND schema_version=? AND storage_mode=? AND installation_id=?", s.SchemaVersion, s.Mode, s.InstallationID)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.New("diagnosis storage reservation lost")
 	}
 	return nil
 }
@@ -176,8 +195,12 @@ func (s *diagnosisStorage) initialize(ctx context.Context, db *sql.DB) error {
 // Check physical base tables, the complete public row shape and the scoped
 // primary key. Ignore generated columns used only by business projections.
 func (s diagnosisStorage) validate(ctx context.Context, db *sql.DB) error {
+	return s.validateLayout(ctx, db, false)
+}
+
+func (s diagnosisStorage) validateLayout(ctx context.Context, db *sql.DB, phaseOne bool) error {
 	columns := strings.Join(strings.Fields(spanColumnNames), "")
-	if err := s.checkTables(ctx, db, false); err != nil {
+	if err := s.checkTables(ctx, db, false, phaseOne); err != nil {
 		return err
 	}
 	var matching int
@@ -192,7 +215,11 @@ func (s diagnosisStorage) validate(ctx context.Context, db *sql.DB) error {
 	if matching != strings.Count(spanInsertColumns, "?") {
 		return errors.New("diagnosis storage span columns missing or incompatible")
 	}
-	for _, name := range []string{s.BusinessTable, s.ResultTable} {
+	tables := []string{s.BusinessTable, s.ResultTable}
+	if !phaseOne {
+		tables = append(tables, s.Prefix+"_diagnosis_mixed")
+	}
+	for _, name := range tables {
 		var key sql.NullString
 		err := db.QueryRowContext(ctx, `SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY ORDINAL_POSITION)
  FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND CONSTRAINT_NAME='PRIMARY'`, name).Scan(&key)
@@ -216,7 +243,7 @@ func (ep *endpoint) handleDiagnosisStorage(w http.ResponseWriter, r *http.Reques
 	s := ep.storage
 	var ready int
 	err := ep.db.QueryRowContext(r.Context(), "SELECT 1 FROM "+tableName(s.Prefix, "diagnosis_storage")+" WHERE id=1 AND ready=TRUE AND schema_version=? AND storage_mode=? AND installation_id=?", s.SchemaVersion, s.Mode, s.InstallationID).Scan(&ready)
-	if err != nil || (s.Mode == diagnosisSplit && s.validate(r.Context(), ep.db) != nil) {
+	if err != nil || s.validate(r.Context(), ep.db) != nil {
 		http.Error(w, "diagnosis storage unavailable", http.StatusServiceUnavailable)
 		return
 	}
