@@ -350,7 +350,10 @@ func IsDeletedTraceReplay(err error) bool { return errors.Is(err, errDeletedTrac
 // a different meaning because an incoming span reused that trace ID. Mixed
 // traces reserve only the original evidence keys.
 func (s traceDeletionStore) guardMigratedKeys(ctx context.Context, tx *sql.Tx, keys []traceSourceKey, writes []traceDeletionWrite) error {
-	reserved, err := s.migratedLocations(ctx, tx, keys)
+	if s.history == noMigrationHistory {
+		return nil
+	}
+	reserved, err := s.migratedLocations(ctx, tx, keys, false)
 	if err != nil {
 		return err
 	}
@@ -362,10 +365,20 @@ func (s traceDeletionStore) guardMigratedKeys(ctx context.Context, tx *sql.Tx, k
 	return nil
 }
 
-func (s traceDeletionStore) migratedLocations(ctx context.Context, tx *sql.Tx, keys []traceSourceKey) (map[traceEvidenceArtifact]bool, error) {
+func (s traceDeletionStore) migratedLocations(ctx context.Context, tx *sql.Tx, keys []traceSourceKey, retiredOnly bool) (map[traceEvidenceArtifact]bool, error) {
 	reserved := map[traceEvidenceArtifact]bool{}
 	for start := 0; start < len(keys); start += traceCoordinationBatchSize {
-		predicate, args := traceKeysSQL(keys[start:min(len(keys), start+traceCoordinationBatchSize)])
+		batch := keys[start:min(len(keys), start+traceCoordinationBatchSize)]
+		var predicate string
+		var args []any
+		if retiredOnly {
+			// Resolve does not hold the ownership locks used by ingest and
+			// deletion. Preserve the locking read, scoped to retired IDs.
+			predicate, args = storedTraceKeysSQL(batch)
+			predicate += " AND span_id='' ORDER BY org_id,space_id,trace_id,span_id FOR UPDATE"
+		} else {
+			predicate, args = traceKeysSQL(batch)
+		}
 		rows, err := tx.QueryContext(ctx, "SELECT org_id,space_id,trace_id,span_id FROM "+s.table("diagnosis_mixed")+" WHERE "+predicate, args...)
 		if err != nil {
 			return nil, err

@@ -246,6 +246,7 @@ func TestDiagnosisMigrationDB(t *testing.T) {
 				action = "resume"
 			}
 			ready := m.expect(t, "resume", "ready")
+			f.restartAfterMigration(t)
 			require.Equal(t, ready.ID, m.expect(t, "verify", "ready").ID)
 			m.expect(t, "apply", "ready")
 			count("traces", 5)
@@ -333,6 +334,7 @@ func TestDiagnosisMigrationMixedDB(t *testing.T) {
 			m.plan = m.expect(t, "scan", "legacy").Plan
 			m.expect(t, "apply", "ready")
 			id := traceIDString(business.TraceID())
+			f.restartAfterMigration(t)
 			require.Equal(t, 2, f.count(t, "traces", id))
 			for _, suffix := range []string{"diagnosis_outputs", "diagnosis_mixed"} {
 				require.Equal(t, 1, f.count(t, suffix, id))

@@ -138,8 +138,11 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 	if err := initializeProjectionSummaries(initCtx, db, cfg); err != nil {
 		logger.Warn("projection summaries unavailable; ingestion retained", "error", err)
 	}
-	initCancel()
 	traceDeletion := newTraceDeletionStore(db, cfg.TablePrefix, cfg.OrgID)
+	if err := traceDeletion.probeMigrationHistory(initCtx); err != nil {
+		logger.Warn("migration history probe unavailable, retaining per-request checks")
+	}
+	initCancel()
 	ep := &endpoint{
 		storage:          storage,
 		diagnosisKey:     key,

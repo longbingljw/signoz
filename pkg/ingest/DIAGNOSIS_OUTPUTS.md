@@ -116,6 +116,14 @@ inputs. Empty span IDs reserve retired trace IDs against business reuse.
 Withdrawal checks an identical linked copy at each recorded location.
 Never restore an old snapshot over a deployment that has admitted new writes.
 
+Only offline migration adds these entries. Restart all providers and readers
+after migration, rollback or restore. Each process checks the table again at
+startup, even if the installation ID is unchanged. With no entries, ingestion
+skips the extra reservation lookup. Source resolution checks retired IDs in
+batches of up to 200 when any exist or the startup probe failed. AgentLens
+filters historical spans only when mixed copies exist. Its startup checks
+must succeed before it accepts work.
+
 ## Write semantics
 
 Split ingestion requires the gateway's `X-Signoz-Ingest-Key` and the single
