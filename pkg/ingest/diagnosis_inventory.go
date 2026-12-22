@@ -65,32 +65,47 @@ func digestFields(h hash.Hash, fields ...[]byte) {
 	}
 }
 
-// Scan a row without retaining prompts, tool results or other telemetry in
-// the plan. Use the native driver representation to preserve NULL vs empty.
-func readHistoryEvent(rows *sql.Rows) (historyEvent, error) {
-	var fields [32]sql.RawBytes
-	var args [32]any
+// Use the same native representation for both sides of a transfer, including
+// NULL vs empty. RawBytes are valid only until the next call to Rows.Next.
+type historyRow [32]sql.RawBytes
+
+func (fields *historyRow) scanArgs() []any {
+	args := make([]any, len(fields))
 	for i := range fields {
 		args[i] = &fields[i]
 	}
-	if err := rows.Scan(args[:]...); err != nil {
-		return historyEvent{}, err
-	}
-	e := historyEvent{key: traceSourceKey{string(fields[0]), string(fields[1]), string(fields[3])}, span: string(fields[4])}
+	return args
+}
+
+func (fields *historyRow) fingerprint() (digest [sha256.Size]byte, size int64) {
 	h := sha256.New()
 	for _, v := range fields {
 		digestFields(h, v)
-		e.bytes += int64(len(v))
+		size += int64(len(v))
 	}
-	copy(e.digest[:], h.Sum(nil))
+	copy(digest[:], h.Sum(nil))
+	return digest, size
+}
+
+func readHistoryEvent(rows *sql.Rows) (historyEvent, error) {
+	var fields historyRow
+	if err := rows.Scan(fields.scanArgs()...); err != nil {
+		return historyEvent{}, err
+	}
+	return fields.event(), nil
+}
+
+func (fields *historyRow) event() historyEvent {
+	e := historyEvent{key: traceSourceKey{string(fields[0]), string(fields[1]), string(fields[3])}, span: string(fields[4])}
+	e.digest, e.bytes = fields.fingerprint()
 	name := string(fields[8])
 	if name != "diagnosis_record" && name != "task_stats" && string(fields[10]) != "agentlens" {
-		return e, nil
+		return e
 	}
 	source := historyPublisher{service: string(fields[10]), scope: string(fields[18]), user: string(fields[28]), product: string(fields[29])}
 	e.kind = e.classify(name, source, fields[21], fields[22])
 	e.parent = string(fields[5])
-	return e, nil
+	return e
 }
 
 func field(m map[string]any, k string) string {
@@ -456,19 +471,35 @@ func (m *storageMigration) checkReferences(ctx context.Context, v *inventory, h 
 	if err := m.checkActivity(ctx, v); err != nil {
 		return err
 	}
+	// Only a forward plan knows which trace IDs will be retired. A live
+	// output may share its trace ID with an unrelated business execution.
 	moved := map[traceSourceKey]bool{}
-	for _, g := range v.groups {
-		if !g.mixed {
-			moved[g.key] = true
+	if h != nil {
+		for _, g := range v.groups {
+			if !g.mixed {
+				moved[g.key] = true
+			}
 		}
 	}
 	for _, g := range v.groups {
 		for _, e := range g.events {
+			// Forward inventory already separates unverified spans. Every
+			// row in the live result table must be a recognized output.
+			if e.kind < recordSpan {
+				if err := m.eventReport(e, "unverified"); err != nil {
+					return err
+				}
+				v.counts["uncertain"]++
+				v.blocked++
+				continue
+			}
 			if len(e.refs) == 0 && e.target == "" && len(e.samples) == 0 {
 				continue
 			}
-			// The original source and its link must still be live. An absent
-			// generation cannot be replaced with a newly minted source ID.
+			// A trace ID can be reused by another Agent after deletion. Only
+			// narrow the marker lookup when every link for this ID proves its
+			// Agent and current generation. A nil entry needs all markers.
+			targets := map[string][]any{}
 			for _, ref := range e.refs {
 				store := traceDeletionStore{prefix: m.prefix}
 				var raw string
@@ -487,28 +518,33 @@ func (m *storageMigration) checkReferences(ctx context.Context, v *inventory, h 
 					}
 					v.counts["unverified_links"]++
 					v.blocked++
+					targets[ref.Trace] = nil
+				} else if agents, seen := targets[ref.Trace]; !seen || agents != nil {
+					targets[ref.Trace] = append(agents, ref.Agent)
 				}
 				v.counts["source_links"]++
 			}
-			targets := map[string]bool{}
-			for _, ref := range e.refs {
-				targets[ref.Trace] = true
-			}
 			for _, id := range append(e.samples, e.target) {
-				if id != "" && !targets[id] {
+				if _, seen := targets[id]; id != "" && !seen {
 					v.counts["unversioned_links"]++
-					targets[id] = true
+					targets[id] = nil
 				}
 			}
-			for id := range targets {
+			for id, agents := range targets {
 				if moved[traceSourceKey{g.key.OrgID, g.key.SpaceID, id}] {
 					v.counts["output_targets"]++
 					if err := m.eventReport(e, "stale_output_reference"); err != nil {
 						return err
 					}
 				}
+				query := "SELECT COUNT(*) FROM " + m.table(markerDeletionTable) + " WHERE " + deletionTraceWhere
+				args := []any{e.key.OrgID, e.key.SpaceID, id}
+				if len(agents) > 0 {
+					query += " AND agent_id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(agents)), ",") + ")"
+					args = append(args, agents...)
+				}
 				var n int
-				if err := m.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+m.table(markerDeletionTable)+" WHERE "+deletionTraceWhere, e.key.OrgID, e.key.SpaceID, id).Scan(&n); err != nil {
+				if err := m.db.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
 					return err
 				}
 				if n > 0 {

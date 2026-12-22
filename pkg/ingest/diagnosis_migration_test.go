@@ -211,8 +211,11 @@ func TestDiagnosisMigrationDB(t *testing.T) {
 					}
 					return nil
 				}
-				_, err := m.execute(ctx, action)
+				interrupted, err := m.execute(ctx, action)
 				require.ErrorIs(t, err, interrupt, stage)
+				if action == "rollback" {
+					require.Equal(t, "interrupted", interrupted.State)
+				}
 				m.checkpoint = nil
 				m.expect(t, "probe", "interrupted")
 			}
@@ -301,6 +304,175 @@ func TestDiagnosisMigrationDB(t *testing.T) {
 	}
 }
 
+func TestDiagnosisMigrationReusedTraceDB(t *testing.T) {
+	for _, name := range []string{"SIGNOZ_TEST_SEEKDB_DSN", "SIGNOZ_TEST_OCEANBASE_DSN"} {
+		t.Run(name, func(t *testing.T) {
+			dsn := os.Getenv(name)
+			if dsn == "" {
+				t.Skip("set a disposable test database DSN")
+			}
+			f, m := migrationFixture(t, dsn)
+			ctx := context.Background()
+			m.plan = m.expect(t, "scan", "legacy").Plan
+			ready := m.expect(t, "apply", "ready")
+			f.restartAfterMigration(t)
+			a := deletionAgent{"ORG", "SPACE", "agent-a"}
+			b := deletionAgent{"ORG", "SPACE", "agent-b"}
+			id, output := strings.Repeat("f", 32), strings.Repeat("d", 32)
+			require.Equal(t, 200, f.sendTraces(a, id, 1, nil).Code)
+			req := traceDeletionInput{deletionAgent: a, RequestID: "delete-a", ActorKey: "fixture", TraceIDs: []string{id}}
+			old := f.command(t, "begin", req, 200)
+			require.Len(t, old.Sources, 1)
+			f.command(t, "commit", req, 200)
+			f.command(t, "finish", req, 200)
+			require.Equal(t, 200, f.sendTraces(b, id, 1, nil).Code)
+			fresh := f.command(t, "resolve", traceDeletionInput{deletionAgent: b, TraceIDs: []string{id}}, 200)
+			require.Len(t, fresh.Sources, 1)
+			require.NotEqual(t, old.Sources[0].Source, fresh.Sources[0].Source)
+
+			// The publishing Agent and the referenced Agent can differ.
+			td := testTraceData(a, output, 1, fresh.Sources)
+			span := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+			attrs := span.Attributes()
+			body := attrs.AsRaw()
+			delete(body, "record.body")
+			delete(body, traceDeletionSourceRefs)
+			body["source"] = fresh.Sources[0]
+			raw, err := json.Marshal(body)
+			require.NoError(t, err)
+			attrs.PutStr("record.body", string(raw))
+			postSplit(t, f, td, 200)
+			require.Equal(t, 1, f.count(t, markerDeletionTable, id))
+			require.Equal(t, 1, f.count(t, evidenceDeletionTable, id))
+			preflight := func() migrationReport {
+				t.Helper()
+				r := ready
+				require.NoError(t, m.checkRollback(ctx, &r))
+				require.EqualValues(t, 1, r.Counts["source_links"])
+				return r
+			}
+			require.Zero(t, preflight().Blocked)
+
+			// Changes after preflight must still stop rollback under lock,
+			// before the ready fence changes.
+			for _, change := range []struct{ query, current, stale string }{
+				{"UPDATE " + m.table(evidenceDeletionTable) + " SET source_id=REPLACE(source_id,?,?) WHERE trace_id=?", fresh.Sources[0].Source, old.Sources[0].Source},
+				{"UPDATE " + m.table(ownershipDeletionTable) + " SET provenance=REPLACE(provenance,?,?) WHERE trace_id=?", fresh.Sources[0].Source, old.Sources[0].Source},
+				{"UPDATE " + m.table(ownershipDeletionTable) + " SET provenance=REPLACE(provenance,?,?) WHERE trace_id=?", b.Agent, a.Agent},
+			} {
+				_, err = f.db.Exec(change.query, change.current, change.stale, id)
+				require.NoError(t, err)
+				_, err = m.execute(ctx, "rollback")
+				require.ErrorContains(t, err, "verified source links")
+				m.expect(t, "verify", "ready")
+				require.EqualValues(t, 1, preflight().Counts["unverified_links"])
+				_, err = f.db.Exec(change.query, change.stale, change.current, id)
+				require.NoError(t, err)
+			}
+
+			// A marker for the actual source Agent must still block recovery.
+			_, err = f.db.Exec("INSERT INTO "+m.table(markerDeletionTable)+" (org_id,space_id,trace_id,agent_id) VALUES (?,?,?,?)", b.Org, b.Space, id, b.Agent)
+			require.NoError(t, err)
+			blocked := preflight()
+			require.EqualValues(t, 1, blocked.Blocked)
+			require.EqualValues(t, 1, blocked.Counts["withdrawn"])
+			_, err = f.db.Exec("DELETE FROM "+m.table(markerDeletionTable)+" WHERE agent_id=?", b.Agent)
+			require.NoError(t, err)
+			// A live business span can share a trace with the output and
+			// survive both rollback and a second migration as a mixed trace.
+			require.Equal(t, 200, f.sendTraces(a, output, 3, nil).Code)
+			require.Zero(t, preflight().Blocked)
+			m.expect(t, "rollback", "legacy")
+			require.Equal(t, 1, f.count(t, "traces", id))
+			require.Equal(t, 2, f.count(t, "traces", output))
+			scan := m.expect(t, "scan", "legacy")
+			require.Zero(t, scan.Blocked)
+			require.EqualValues(t, 1, scan.Counts["mixed_traces"])
+			require.EqualValues(t, 1, scan.Counts["source_links"])
+			m.plan, m.run = scan.Plan, strings.Repeat("a", 32)
+			m.expect(t, "apply", "ready")
+			m.expect(t, "rollback", "legacy")
+			require.Equal(t, 2, f.count(t, "traces", output))
+
+			// Without a source generation the old marker remains ambiguous.
+			span.SetSpanID(pcommon.SpanID{2})
+			attrs.Remove(traceDeletionSourceRefs)
+			delete(body, "source")
+			raw, err = json.Marshal(body)
+			require.NoError(t, err)
+			attrs.PutStr("record.body", string(raw))
+			m.seed(t, td)
+			scan = m.expect(t, "scan", "legacy")
+			require.EqualValues(t, 1, scan.Counts["unversioned_links"])
+			require.EqualValues(t, 1, scan.Counts["withdrawn"])
+			require.EqualValues(t, 1, scan.Blocked)
+		})
+	}
+}
+
+func TestDiagnosisMigrationDestinationDB(t *testing.T) {
+	for _, name := range []string{"SIGNOZ_TEST_SEEKDB_DSN", "SIGNOZ_TEST_OCEANBASE_DSN"} {
+		t.Run(name, func(t *testing.T) {
+			dsn := os.Getenv(name)
+			if dsn == "" {
+				t.Skip("set a disposable test database DSN")
+			}
+			f, m := migrationFixture(t, dsn)
+			ctx := context.Background()
+			m.plan = m.expect(t, "scan", "legacy").Plan
+			ready := m.expect(t, "apply", "ready")
+			f.restartAfterMigration(t)
+
+			td := ptrace.NewTraces()
+			output := historicalSpan(td, 4, false)
+			id := traceIDString(output.TraceID())
+			postSplit(t, f, td, 200)
+			require.Equal(t, 200, f.sendTraces(deletionAgent{"ORG", "OTHER", "agent-a"}, id, 4, nil).Code)
+			require.NoError(t, m.checkRollback(ctx, &ready))
+			require.Zero(t, ready.Blocked)
+
+			// A conflicting span arrives between scan and rollback. There
+			// is no historical locator for either live publication.
+			require.Equal(t, 200, f.sendTraces(deletionAgent{"ORG", "SPACE", "agent-a"}, id, 4, nil).Code)
+			require.Zero(t, f.count(t, "diagnosis_mixed", id))
+			locked, err := m.execute(ctx, "rollback")
+			require.ErrorContains(t, err, "conflicting destination span")
+			require.EqualValues(t, 1, locked.Blocked)
+			require.EqualValues(t, 1, locked.Counts["destination_conflicts"])
+			require.Equal(t, "done", m.expect(t, "probe", "ready").Stage)
+			for table, want := range map[string]string{"traces": "fixture span", "diagnosis_outputs": "diagnosis_record"} {
+				var got string
+				require.NoError(t, f.db.QueryRow("SELECT span_name FROM "+m.table(table)+" WHERE "+deletionTraceWhere, "ORG", "SPACE", id).Scan(&got))
+				require.Equal(t, want, got)
+			}
+
+			var report bytes.Buffer
+			m.manifest = json.NewEncoder(&report)
+			require.NoError(t, m.checkRollback(ctx, &ready))
+			require.Equal(t, locked.Blocked, ready.Blocked)
+			require.Equal(t, locked.Counts, ready.Counts)
+			var conflict map[string]any
+			require.NoError(t, json.Unmarshal(report.Bytes(), &conflict))
+			require.Equal(t, "destination_conflict", conflict["action"])
+			require.Equal(t, "ORG", conflict["org_id"])
+			require.Equal(t, "SPACE", conflict["space_id"])
+			require.Equal(t, id, conflict["trace_id"])
+			require.Equal(t, spanIDString(output.SpanID()), conflict["span_id"])
+			require.NotContains(t, report.String(), "record.body")
+
+			// Legacy business tables can use a case-insensitive collation.
+			// Count an alias exactly when the destination lookup matches it.
+			td = ptrace.NewTraces()
+			alias := historicalSpan(td, 5, false)
+			aliasID := traceIDString(alias.TraceID())
+			postSplit(t, f, td, 200)
+			require.Equal(t, 200, f.sendTraces(deletionAgent{"ORG", "space", "agent-a"}, aliasID, 5, nil).Code)
+			require.NoError(t, m.checkRollback(ctx, &ready))
+			require.EqualValues(t, 1+f.count(t, "traces", aliasID), ready.Counts["destination_conflicts"])
+		})
+	}
+}
+
 func TestDiagnosisMigrationMixedDB(t *testing.T) {
 	for _, name := range []string{"SIGNOZ_TEST_SEEKDB_DSN", "SIGNOZ_TEST_OCEANBASE_DSN"} {
 		t.Run(name, func(t *testing.T) {
@@ -340,6 +512,19 @@ func TestDiagnosisMigrationMixedDB(t *testing.T) {
 				require.Equal(t, 1, f.count(t, suffix, id))
 			}
 			require.Equal(t, 409, f.sendTraces(deletionAgent{"ORG", "SPACE", "agent-a"}, id, 2, nil).Code)
+			// The same payload and attributes can hide a difference in a
+			// nullable column or the original timestamp. Both must block.
+			for _, change := range []string{
+				"status_message=NULL,updated_at=updated_at",
+				"status_message='',updated_at='2020-01-01 00:00:00'",
+			} {
+				_, err = m.db.Exec("UPDATE "+m.table("traces")+" SET "+change+" WHERE trace_id=? AND span_id=?", id, "0200000000000000")
+				require.NoError(t, err)
+				blocked, err := m.execute(context.Background(), "rollback")
+				require.ErrorContains(t, err, "conflicting destination span")
+				require.EqualValues(t, 1, blocked.Counts["destination_conflicts"])
+				require.Equal(t, "done", m.expect(t, "probe", "ready").Stage)
+			}
 			_, err = m.db.Exec("UPDATE "+m.table("traces")+" SET payload='{}' WHERE trace_id=? AND span_id=?", id, "0200000000000000")
 			require.NoError(t, err)
 			_, err = m.execute(context.Background(), "verify")
@@ -347,6 +532,11 @@ func TestDiagnosisMigrationMixedDB(t *testing.T) {
 			_, err = m.execute(context.Background(), "rollback")
 			require.Error(t, err)
 			require.Equal(t, 1, f.count(t, "diagnosis_outputs", id))
+			_, err = m.db.Exec("DELETE FROM "+m.table("traces")+" WHERE trace_id=? AND span_id=?", id, "0200000000000000")
+			require.NoError(t, err)
+			_, err = m.execute(context.Background(), "rollback")
+			require.ErrorContains(t, err, "missing or conflicting mixed copy")
+			require.Equal(t, "done", m.expect(t, "probe", "ready").Stage)
 		})
 	}
 }

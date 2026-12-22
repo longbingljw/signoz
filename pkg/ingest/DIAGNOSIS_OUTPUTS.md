@@ -89,6 +89,26 @@ agreement and source generations. Resolve unverifiable publications, active
 writers and pending withdrawals before proceeding. A stale saved selection
 is reported and continues to point to its original ID.
 
+For a completed migration, a managed scan also checks the current outputs,
+mixed copies and evidence links before the driver stops services for rollback.
+The provider repeats these checks under the rollback lock. A source reference
+must match the current generation, its owning Agent and the exact evidence
+link. If another Agent reused a withdrawn trace ID, only the referenced
+Agent's deletion marker applies to a verified link. Without a proven
+generation, any marker in the same organization and Space blocks that trace
+ID. Inspect `unverified_links`, `withdrawn` and `uncertain` in the scan counts.
+
+The managed scan and locked rollback also compare every output against the
+business row with the same organization, Space, trace ID and span ID. The
+lookup uses the business table's key collations and includes new outputs
+without a mixed locator. Different span IDs and identical retained copies
+are safe. A difference in any transferred column, including `updated_at` or
+NULL versus an empty value, increments `destination_conflicts`. The private
+manifest lists the affected keys as `destination_conflict`. A blocked
+rollback leaves both rows intact and the installation ready at stage `done`.
+Investigate the affected keys before retrying. Never overwrite a business
+span to force rollback.
+
 Some older gateways supplied the `agentlens` key ID before the publisher
 marker existed. The offline scan counts these candidates as
 `legacy_key_outputs` and identifies them with `legacy_key` in the manifest.
@@ -123,6 +143,14 @@ skips the extra reservation lookup. Source resolution checks retired IDs in
 batches of up to 200 when any exist or the startup probe failed. AgentLens
 filters historical spans only when mixed copies exist. Its startup checks
 must succeed before it accepts work.
+
+Use `purpose=diagnosis_input` on the native trace list and detail endpoints
+(including `view=count`) for diagnosis selection. They return
+`X-AIVision-Trace-Purpose: diagnosis_input` and exclude exact mixed span
+locations before aggregation, pagination and detail limits. Preserve the
+header through proxies. The query service probes on the first such read and
+skips the exclusion only after confirming there are no mixed spans. Ordinary
+trace requests continue to include the original history.
 
 ## Write semantics
 

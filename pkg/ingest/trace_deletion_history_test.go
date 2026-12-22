@@ -34,7 +34,9 @@ func (f *deletionFixture) restartAfterMigration(t *testing.T) {
 	}
 	f.router = mux.NewRouter()
 	f.router.HandleFunc("/v1/traces", ep.handleTraces).Methods(http.MethodPost)
-	f.router.HandleFunc("/v1/trace-deletions/resolve", ep.handleTraceDeletion("resolve")).Methods(http.MethodPost)
+	for _, action := range []string{"resolve", "begin", "commit", "finish"} {
+		f.router.HandleFunc("/v1/trace-deletions/"+action, ep.handleTraceDeletion(action)).Methods(http.MethodPost)
+	}
 }
 
 func TestMigrationHistoryGuards(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // A transfer only ever mutates one complete, scoped group at a time. The
@@ -58,7 +59,7 @@ func (m *storageMigration) reconcile(ctx context.Context, v *inventory, clean bo
 	}
 	// Compare the complete set, including all older feedback versions. Counts
 	// alone would accept a missing version and an unrelated replacement.
-	outputs, err := m.readOutputs(ctx)
+	outputs, err := m.readOutputs(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -116,14 +117,18 @@ func (m *storageMigration) reconcile(ctx context.Context, v *inventory, clean bo
 			return errors.New("late write to retired trace")
 		}
 	}
-	return m.verifyLocations(ctx)
+	return m.verifyLocations(ctx, true)
 }
 
-func (m *storageMigration) verifyLocations(ctx context.Context) error {
+func (m *storageMigration) verifyLocations(ctx context.Context, comparePayload bool) error {
 	// Empty span IDs reserve output-only trace IDs. Nonempty IDs identify the
 	// exact originals in genuine mixed traces, independently of ID collisions.
+	invalid := "b.span_id IS NULL OR o.span_id IS NULL"
+	if comparePayload {
+		invalid += " OR BINARY b.payload<>BINARY o.payload OR BINARY b.attributes<>BINARY o.attributes OR BINARY b.resource_attributes<>BINARY o.resource_attributes"
+	}
 	var missing int64
-	err := m.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+m.table("diagnosis_mixed")+" m LEFT JOIN "+m.table("traces")+" b USING(org_id,space_id,trace_id,span_id) LEFT JOIN "+m.table("diagnosis_outputs")+" o USING(org_id,space_id,trace_id,span_id) WHERE m.span_id<>'' AND (b.span_id IS NULL OR o.span_id IS NULL OR BINARY b.payload<>BINARY o.payload OR BINARY b.attributes<>BINARY o.attributes OR BINARY b.resource_attributes<>BINARY o.resource_attributes)").Scan(&missing)
+	err := m.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+m.table("diagnosis_mixed")+" m LEFT JOIN "+m.table("traces")+" b USING(org_id,space_id,trace_id,span_id) LEFT JOIN "+m.table("diagnosis_outputs")+" o USING(org_id,space_id,trace_id,span_id) WHERE m.span_id<>'' AND ("+invalid+")").Scan(&missing)
 	if err != nil {
 		return err
 	}
@@ -133,17 +138,73 @@ func (m *storageMigration) verifyLocations(ctx context.Context) error {
 	return nil
 }
 
-func (m *storageMigration) readOutputs(ctx context.Context) ([]historyGroup, error) {
-	rows, err := m.db.QueryContext(ctx, "SELECT "+migrationColumns+" FROM "+m.table("diagnosis_outputs")+historyOrder)
+// The result table uses utf8mb4_bin. A plain join can therefore miss a
+// business key that readGroup would find under a case-insensitive collation.
+// Apply each destination column's collation to the output side of the join.
+func (m *storageMigration) rollbackSpanKey(ctx context.Context) (string, error) {
+	rows, err := m.db.QueryContext(ctx, `SELECT COLUMN_NAME,COLLATION_NAME FROM information_schema.COLUMNS
+ WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME IN ('org_id','space_id','trace_id','span_id')`, m.prefix+"_traces")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var conditions []string
+	for rows.Next() {
+		var name, collation string
+		if err := rows.Scan(&name, &collation); err != nil {
+			return "", err
+		}
+		if !tablePrefixPattern.MatchString(name) || !tablePrefixPattern.MatchString(collation) {
+			return "", errors.New("invalid destination key metadata")
+		}
+		conditions = append(conditions, "b."+name+"=o."+name+" COLLATE "+collation)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if len(conditions) != 4 {
+		return "", errors.New("incomplete destination key metadata")
+	}
+	return strings.Join(conditions, " AND "), nil
+}
+
+func (m *storageMigration) readOutputs(ctx context.Context, rollback *inventory) ([]historyGroup, error) {
+	var output, dest historyRow
+	args := output.scanArgs()
+	outputs := "SELECT " + migrationColumns + " FROM " + m.table("diagnosis_outputs")
+	query := outputs + historyOrder
+	if rollback != nil {
+		key, err := m.rollbackSpanKey(ctx)
+		if err != nil {
+			return nil, err
+		}
+		// A live business span can share a key with an output without any
+		// mixed locator. Compare the same columns as transferGroup in one
+		// read, excluding generated business projection columns.
+		query = "SELECT o.*,b.* FROM (" + outputs + ") o LEFT JOIN (SELECT " + migrationColumns +
+			" FROM " + m.table("traces") + ") b ON " + key +
+			" ORDER BY o.org_id,o.space_id,o.trace_id,o.span_id"
+		args = append(args, dest.scanArgs()...)
+	}
+	rows, err := m.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var groups []historyGroup
 	for rows.Next() {
-		e, err := readHistoryEvent(rows)
-		if err != nil {
+		if err := rows.Scan(args...); err != nil {
 			return nil, err
+		}
+		e := output.event()
+		if rollback != nil && dest[0] != nil { // org_id is NOT NULL on a match.
+			if digest, _ := dest.fingerprint(); digest != e.digest {
+				rollback.blocked++
+				rollback.counts["destination_conflicts"]++
+				if err := m.eventReport(e, "destination_conflict"); err != nil {
+					return nil, err
+				}
+			}
 		}
 		if len(groups) == 0 || groups[len(groups)-1].key != e.key {
 			groups = append(groups, historyGroup{key: e.key})
@@ -321,34 +382,45 @@ func (m *storageMigration) clearPrepared(ctx context.Context) error {
 	return nil
 }
 
-// Recovery operates on the current live set. A backup from before cutover
-// cannot account for feedback, deletions and new business traces.
-func (m *storageMigration) rollback(ctx context.Context, r migrationReport) error {
+// Run before the managed driver stops services and again under the rollback
+// lock. A fresh split installation has no migration to reverse, so only its
+// active writers, deletions and tasks are relevant.
+func (m *storageMigration) checkRollback(ctx context.Context, r *migrationReport) error {
+	v := &inventory{counts: map[string]int64{}}
 	if r.Stage == "done" {
-		// The staged applications may have accepted more work since cutover.
-		// Check live links and write gates again before changing the fence.
-		if err := m.verifyLocations(ctx); err != nil {
+		// Check for missing copies here. The output scan compares every
+		// transferred field and reports conflicts by physical key.
+		if err := m.verifyLocations(ctx, false); err != nil {
 			return err
 		}
-		outputs, err := m.readOutputs(ctx)
+		outputs, err := m.readOutputs(ctx, v)
 		if err != nil {
 			return err
 		}
-		for _, group := range outputs {
-			for _, event := range group.events {
-				if event.kind < recordSpan {
-					return errors.New("unverified output during rollback")
-				}
-			}
-		}
-		v := &inventory{groups: outputs, counts: map[string]int64{}}
+		v.groups = outputs
+	}
+	if err := m.checkReferences(ctx, v, nil); err != nil {
+		return err
+	}
+	r.Blocked, r.Counts = v.blocked, v.counts
+	return nil
+}
+
+// Recovery operates on the current live set. A backup from before cutover
+// cannot account for feedback, deletions and new business traces.
+func (m *storageMigration) rollback(ctx context.Context, r *migrationReport) error {
+	if r.Stage == "done" {
 		profile := *m
 		profile.managed = r.managed
-		if err := profile.checkReferences(ctx, v, nil); err != nil {
+		if err := profile.checkRollback(ctx, r); err != nil {
 			return err
 		}
-		if v.blocked != 0 {
-			return errors.New("rollback requires idle writers and verified source links")
+		if r.Blocked != 0 {
+			r.Reason = "rollback requires idle writers and verified source links"
+			if r.Counts["destination_conflicts"] != 0 {
+				r.Reason = "conflicting destination span detected before rollback"
+			}
+			return errors.New(r.Reason)
 		}
 		if err := m.checkLock(ctx); err != nil {
 			return err
@@ -356,27 +428,27 @@ func (m *storageMigration) rollback(ctx context.Context, r migrationReport) erro
 	}
 	if r.Stage == "reserved" {
 		// Either no DDL ran yet, or preparation stopped between implicit commits.
-		if err := m.prepare(ctx, &r); err != nil {
+		if err := m.prepare(ctx, r); err != nil {
 			return err
 		}
 	}
 	if r.Stage != "reversing" && r.Stage != "reverting" {
-		if err := m.beginRollback(ctx, &r); err != nil {
+		if err := m.beginRollback(ctx, r); err != nil {
 			return err
 		}
 	}
 	if r.Stage == "reversing" {
-		groups, err := m.readOutputs(ctx)
+		groups, err := m.readOutputs(ctx, nil)
 		if err != nil {
 			return err
 		}
-		if err = m.transfer(ctx, &r, groups); err != nil {
+		if err = m.transfer(ctx, r, groups); err != nil {
 			return err
 		}
 		if err = m.clearPrepared(ctx); err != nil {
 			return err
 		}
-		if err = m.advance(ctx, &r, "reverting"); err != nil {
+		if err = m.advance(ctx, r, "reverting"); err != nil {
 			return err
 		}
 	}
@@ -387,7 +459,7 @@ func (m *storageMigration) rollback(ctx context.Context, r migrationReport) erro
 		return err
 	}
 	if present {
-		groups, err := m.readOutputs(ctx)
+		groups, err := m.readOutputs(ctx, nil)
 		if err != nil {
 			return err
 		}
@@ -419,7 +491,7 @@ func (m *storageMigration) rollback(ctx context.Context, r migrationReport) erro
 			return err
 		}
 	}
-	return m.publish(ctx, &r, diagnosisLegacy, "reverted")
+	return m.publish(ctx, r, diagnosisLegacy, "reverted")
 }
 
 // On a live installation both updates must commit together. A ready marker
@@ -453,6 +525,6 @@ func (m *storageMigration) beginRollback(ctx context.Context, r *migrationReport
 	if err = tx.Commit(); err != nil {
 		return err
 	}
-	r.Stage, r.Completed = "reversing", 0
+	r.State, r.Stage, r.Completed = "interrupted", "reversing", 0
 	return m.stop(r.Stage)
 }

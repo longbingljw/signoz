@@ -182,7 +182,7 @@ func (m *storageMigration) execute(ctx context.Context, action string) (migratio
 		if r.State != "ready" || m.run != "" && r.Run != m.run {
 			return r, errors.New("installation is not ready")
 		}
-		return r, m.verifyLocations(ctx)
+		return r, m.verifyLocations(ctx, true)
 	}
 	if action == "rollback" {
 		if r.Run != m.run || r.State == "inconsistent" {
@@ -191,18 +191,15 @@ func (m *storageMigration) execute(ctx context.Context, action string) (migratio
 		if r.Stage == "reverted" {
 			return r, nil
 		}
-		if err := m.rollback(ctx, r); err != nil {
+		if err := m.rollback(ctx, &r); err != nil {
 			return r, err
 		}
 		return m.probe(ctx)
 	}
 	if r.State == "ready" {
 		if action == "scan" && m.managed {
-			activity := &inventory{counts: map[string]int64{}}
-			if err := m.checkActivity(ctx, activity); err != nil {
-				return r, err
-			}
-			r.Blocked, r.Counts = activity.blocked, activity.counts
+			err := m.checkRollback(ctx, &r)
+			return r, err
 		}
 		if action != "scan" && (r.Run != m.run || r.Plan != m.plan) {
 			return r, errors.New("unrelated completed run")
