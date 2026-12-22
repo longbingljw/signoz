@@ -68,7 +68,7 @@ func TestHistoricalOwnership(t *testing.T) {
 			e := historyEvent{key: traceSourceKey{"ORG", "SPACE", traceIDString(span.TraceID())}, span: "0900000000000000"}
 			r, _ := json.Marshal(resource.AsRaw())
 			a, _ := json.Marshal(attrs.AsRaw())
-			require.Equal(t, tc.want, e.classify(span.Name(), "agentlens", r, a))
+			require.Equal(t, tc.want, e.classify(span.Name(), historyPublisher{service: "agentlens"}, r, a))
 		})
 	}
 }

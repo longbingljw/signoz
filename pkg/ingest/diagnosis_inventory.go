@@ -32,6 +32,7 @@ type historyEvent struct {
 	samples                                               []string
 	kind                                                  historyKind
 	reviewed                                              bool
+	legacyKey                                             bool
 	refs                                                  []traceDeletionSource
 	digest                                                [sha256.Size]byte
 	bytes                                                 int64
@@ -86,7 +87,8 @@ func readHistoryEvent(rows *sql.Rows) (historyEvent, error) {
 	if name != "diagnosis_record" && name != "task_stats" && string(fields[10]) != "agentlens" {
 		return e, nil
 	}
-	e.kind = e.classify(name, string(fields[10]), fields[21], fields[22])
+	source := historyPublisher{service: string(fields[10]), scope: string(fields[18]), user: string(fields[28]), product: string(fields[29])}
+	e.kind = e.classify(name, source, fields[21], fields[22])
 	e.parent = string(fields[5])
 	return e, nil
 }
@@ -96,7 +98,11 @@ func field(m map[string]any, k string) string {
 	return v
 }
 
-func (e *historyEvent) classify(name, service string, resource, attributes []byte) historyKind {
+type historyPublisher struct {
+	service, scope, user, product string
+}
+
+func (e *historyEvent) classify(name string, source historyPublisher, resource, attributes []byte) historyKind {
 	var r, a, body map[string]any
 	if json.Unmarshal(resource, &r) != nil || json.Unmarshal(attributes, &a) != nil {
 		return unverifiedSpan
@@ -109,16 +115,31 @@ func (e *historyEvent) classify(name, service string, resource, attributes []byt
 		if field(r, diagnosisKeyID) != "" && r[traceDeletionEvidencePublisher] == nil {
 			return businessSpan
 		}
-		if service == "agentlens" && (name == "diagnosis_record" || name == "task_stats") && (a["record.body"] != nil || a["task_uuid"] != nil || a["job_uuid"] != nil) {
+		if source.service == "agentlens" && (name == "diagnosis_record" || name == "task_stats") && (a["record.body"] != nil || a["task_uuid"] != nil || a["job_uuid"] != nil) {
 			return unverifiedSpan
 		}
 		return businessSpan
 	}
-	if !stamped || !internal || service != "agentlens" || field(r, "service.name") != "agentlens" ||
+	if !internal || source.service != "agentlens" || field(r, "service.name") != "agentlens" ||
 		field(r, trustedOrgIDKey) != e.key.OrgID || field(r, trustedSpaceIDKey) != e.key.SpaceID || e.agent == "" ||
 		e.key.OrgID == "" || e.key.SpaceID == "" || !acceptsTraceDeletionID(e.key.TraceID) || !mediaSpanID.MatchString(e.span) ||
 		json.Unmarshal([]byte(field(a, "record.body")), &body) != nil || body == nil {
 		return unverifiedSpan
+	}
+	// The pre-deletion gateway stamped the service key but had no publisher
+	// bit or source references. Never downgrade a malformed modern envelope.
+	// A legacy candidate also needs independent verification in the app DBs.
+	if !stamped {
+		_, hasPublisher := r[traceDeletionEvidencePublisher]
+		_, hasRefs := a[traceDeletionSourceRefs]
+		_, misplacedPublisher := a[traceDeletionEvidencePublisher]
+		_, misplacedRefs := r[traceDeletionSourceRefs]
+		if hasPublisher || hasRefs || misplacedPublisher || misplacedRefs || source.scope != "agentlens.records" ||
+			source.user == "" || source.user != field(r, trustedUserIDKey) ||
+			source.product == "" || source.product != field(r, "aivision.agent.product") {
+			return unverifiedSpan
+		}
+		e.legacyKey = true
 	}
 	e.owner = field(a, "owner_id")
 	e.task, e.job = field(a, "task_uuid"), field(a, "job_uuid")
@@ -154,6 +175,9 @@ func (e *historyEvent) classify(name, service string, resource, attributes []byt
 	}
 	switch name {
 	case "diagnosis_record":
+		if e.legacyKey && (field(body, "space_uuid") != e.key.SpaceID || field(a, "diagnoser_uuid") == "") {
+			return unverifiedSpan
+		}
 		e.record, e.target = field(a, "uuid"), field(a, "target_id")
 		e.reviewed = field(a, "reviewed_at") != ""
 		if e.record == "" || e.target == "" || field(a, "target_type") != "trace" ||
@@ -237,7 +261,7 @@ func (m *storageMigration) eventReport(e historyEvent, action string) error {
 		"action": action, "org_id": e.key.OrgID, "space_id": e.key.SpaceID, "trace_id": e.key.TraceID,
 		"span_id": e.span, "sha256": hex.EncodeToString(e.digest[:]), "task_id": e.task,
 		"job_id": e.job, "owner_id": e.owner, "record_id": e.record, "feedback": e.reviewed,
-		"target_id": e.target, "samples": e.samples, "sources": e.refs,
+		"target_id": e.target, "samples": e.samples, "sources": e.refs, "legacy_key": e.legacyKey,
 	})
 }
 
@@ -333,11 +357,76 @@ func (m *storageMigration) inventory(ctx context.Context, partial bool) (*invent
 	if err := finish(); err != nil {
 		return nil, err
 	}
+	if err = m.checkLegacyPublishers(ctx, v); err != nil {
+		return nil, err
+	}
 	if err = m.checkReferences(ctx, v, h); err != nil {
 		return nil, err
 	}
 	v.plan = hex.EncodeToString(h.Sum(nil))
 	return v, nil
+}
+
+// App tasks can expire before their telemetry. Require the job to own the
+// exact Space and Agent and check the task's job whenever the task survives.
+// A SpaceKey alias could mint the same key ID, even if later revoked.
+const legacyPublisherQuery = `SELECT COUNT(*), COUNT(CASE WHEN
+ j.space_uuid=BINARY ? AND j.agent_uuid=BINARY ? AND s.id IS NOT NULL
+ AND k.id IS NULL AND (t.uuid IS NULL OR t.job_uuid=BINARY j.uuid)
+ THEN 1 END)
+ FROM agentlens.agentlens_job j
+ LEFT JOIN aivision.aivision_space s ON s.uuid=BINARY j.space_uuid
+ LEFT JOIN aivision.aivision_space_key k ON k.space_id=s.id AND k.key_alias='agentlens'
+ LEFT JOIN agentlens.agentlens_task t ON t.uuid=?
+ WHERE j.uuid=BINARY ?`
+
+func (m *storageMigration) legacyPublisherBlocker(ctx context.Context, e historyEvent) (string, error) {
+	if !m.managed {
+		return "legacy_requires_managed", nil
+	}
+	var rows, matches int
+	if err := m.db.QueryRowContext(ctx, legacyPublisherQuery, e.key.SpaceID, e.agent, e.task, e.job).Scan(&rows, &matches); err != nil {
+		return "", err
+	}
+	if rows == 0 {
+		return "legacy_missing_jobs", nil
+	}
+	if rows != 1 || matches != 1 {
+		return "legacy_key_conflicts", nil
+	}
+	return "", nil
+}
+
+func (m *storageMigration) checkLegacyPublishers(ctx context.Context, v *inventory) error {
+	type identity struct{ task, job, space, agent string }
+	decisions := make(map[identity]string)
+	for _, group := range v.groups {
+		for _, e := range group.events {
+			if !e.legacyKey {
+				continue
+			}
+			v.counts["legacy_key_outputs"]++
+			id := identity{e.task, e.job, e.key.SpaceID, e.agent}
+			reason, found := decisions[id]
+			if !found {
+				var err error
+				reason, err = m.legacyPublisherBlocker(ctx, e)
+				if err != nil {
+					return err
+				}
+				decisions[id] = reason
+			}
+			if reason == "" {
+				continue
+			}
+			v.blocked++
+			v.counts[reason]++
+			if err := m.eventReport(e, reason); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (m *storageMigration) checkActivity(ctx context.Context, v *inventory) error {

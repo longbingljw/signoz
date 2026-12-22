@@ -82,13 +82,27 @@ intended disposition or reason for review. The final line contains the
 summary. Treat an incomplete file as invalid. Protect and expire it together
 with the recovery journal. No raw span bodies or saved queries are exported.
 
-Only upgrade from a trusted ingestion path which stripped caller-provided
-publisher markers and minted the internal AgentLens identity. The scanner
-checks both typed markers, record fields, task and scope agreement and source
-generations. Resolve unverifiable publications, active writers and pending
-withdrawals before proceeding. A stale saved selection is reported and
-continues to point to its original ID. The driver cannot repair an absent
-proof of publication by guessing from names or field values.
+Only upgrade from a trusted ingestion path that stripped caller-provided
+identity fields and minted the internal AgentLens identity. The scanner
+checks the service key, publisher marker, record fields, task and scope
+agreement and source generations. Resolve unverifiable publications, active
+writers and pending withdrawals before proceeding. A stale saved selection
+is reported and continues to point to its original ID.
+
+Some older gateways supplied the `agentlens` key ID before the publisher
+marker existed. The offline scan counts these candidates as
+`legacy_key_outputs` and identifies them with `legacy_key` in the manifest.
+The marker and source references must be absent. The scanner requires the
+original `agentlens.records` scope and consistent user, product and record
+metadata. Without `--managed`, these rows block migration with
+`legacy_requires_managed`. Managed scans require the job to match the Space
+and Agent. A retained task must belong to that job. A task may have expired.
+Rows with missing jobs block migration with `legacy_missing_jobs`. Mismatches
+or a regular SpaceKey with the `agentlens` alias in that Space (including revoked
+keys still in the database) block migration with `legacy_key_conflicts`.
+If gateway history or prior alias use cannot be
+verified, stop before approving the upgrade. Live writes still require both
+markers. Migration does not synthesize missing source generations.
 
 The journal in `<prefix>_diagnosis_migration` and the control row protect
 implicit DDL boundaries. Each scoped trace is a separate transaction with
