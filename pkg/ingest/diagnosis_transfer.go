@@ -46,7 +46,7 @@ func (m *storageMigration) forward(ctx context.Context, r *migrationReport, v *i
 	if err := m.stop("verified"); err != nil {
 		return err
 	}
-	return m.publish(ctx, r, diagnosisSplit, "done")
+	return m.publish(ctx, r, diagnosisSplit, "done", v.deletedLinks)
 }
 
 func (m *storageMigration) reconcile(ctx context.Context, v *inventory, clean bool) error {
@@ -567,7 +567,7 @@ func (m *storageMigration) rollback(ctx context.Context, r *migrationReport) err
 			return err
 		}
 	}
-	return m.publish(ctx, r, diagnosisLegacy, "reverted")
+	return m.publish(ctx, r, diagnosisLegacy, "reverted", nil)
 }
 
 // On a live installation both updates must commit together. A ready marker

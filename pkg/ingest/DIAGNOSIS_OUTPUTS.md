@@ -98,6 +98,17 @@ Agent's deletion marker applies to a verified link. Without a proven
 generation, any marker in the same organization and Space blocks that trace
 ID. Inspect `unverified_links`, `withdrawn` and `uncertain` in the scan counts.
 
+Older installations could delete a diagnosis trace directly and leave a
+link from its business source. The upgrade lists these links as
+`remove_deleted_output_link` in the private manifest and counts them in
+`deleted_output_links`. It checks the source generation, the completed
+deletion command, the matching replay marker, cleared ownership and the
+absence of retained data for the deleted trace. Missing or ambiguous proof
+blocks the upgrade with `unverified_links`. Check the affected keys against
+a consistent backup. The final cutover transaction rechecks the proof and
+removes only the confirmed links. Rollback preserves the deletion markers
+and does not recreate those links.
+
 Upgrade and rollback check the entire trace key before copying any spans.
 If different organization, Space or trace ID values compare equal under
 the business table's collations, the transfer could cross a trace boundary.

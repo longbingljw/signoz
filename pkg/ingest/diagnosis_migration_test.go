@@ -76,6 +76,11 @@ func TestHistoricalOwnership(t *testing.T) {
 func migrationFixture(t *testing.T, dsn string) (deletionFixture, *storageMigration) {
 	t.Helper()
 	f := newDeletionFixture(t, dsn, false)
+	return f, f.legacyMigration(t)
+}
+
+func (f deletionFixture) legacyMigration(t *testing.T) *storageMigration {
+	t.Helper()
 	m := &storageMigration{db: f.db, prefix: f.prefix, run: strings.Repeat("d", 32)}
 	// Recreate the pinned pre-marker schema, with real withdrawal and read
 	// model tables. Raw ingestion below uses its original single destination.
@@ -83,7 +88,7 @@ func migrationFixture(t *testing.T, dsn string) (deletionFixture, *storageMigrat
 		_, err := f.db.Exec("DROP TABLE " + m.table(name))
 		require.NoError(t, err)
 	}
-	return f, m
+	return m
 }
 
 func (m *storageMigration) seed(t *testing.T, td ptrace.Traces) {

@@ -46,6 +46,7 @@ type historyGroup struct {
 
 type inventory struct {
 	groups                 []historyGroup
+	deletedLinks           []legacyEvidenceLink
 	counts                 map[string]int64
 	blocked, requiredBytes int64
 	plan                   string
@@ -396,6 +397,9 @@ func (m *storageMigration) inventory(ctx context.Context, partial bool) (*invent
 		return nil, err
 	}
 	if err = m.checkReferences(ctx, v, h); err != nil {
+		return nil, err
+	}
+	if err = m.checkDeletedLinks(ctx, v, h, partial); err != nil {
 		return nil, err
 	}
 	v.plan = hex.EncodeToString(h.Sum(nil))

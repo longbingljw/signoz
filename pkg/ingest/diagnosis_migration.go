@@ -448,7 +448,7 @@ func (m *storageMigration) prepare(ctx context.Context, r *migrationReport) erro
 	return m.advance(ctx, r, "copying")
 }
 
-func (m *storageMigration) publish(ctx context.Context, r *migrationReport, mode, stage string) error {
+func (m *storageMigration) publish(ctx context.Context, r *migrationReport, mode, stage string, links []legacyEvidenceLink) error {
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -467,6 +467,13 @@ func (m *storageMigration) publish(ctx context.Context, r *migrationReport, mode
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return errors.New("journal changed")
+	}
+	// Keep the original inventory intact until cutover commits. A failed
+	// publication can then resume with exactly the same confirmed plan.
+	if len(links) > 0 {
+		if err := m.removeDeletedLinks(ctx, tx, links); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
