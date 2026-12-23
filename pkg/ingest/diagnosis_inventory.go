@@ -291,10 +291,26 @@ func (m *storageMigration) inventory(ctx context.Context, partial bool) (*invent
 	// A checkpoint after cleanup has only the output copy. Reconstruct the
 	// frozen input set, counting mixed copies exactly once.
 	query := "SELECT " + migrationColumns + " FROM " + m.table("traces")
+	order := historyOrder
+	var c businessCollations
 	if partial {
+		var err error
+		c, err = m.businessCollations(ctx)
+		if err != nil {
+			return nil, err
+		}
 		query += " UNION ALL SELECT " + migrationColumns + " FROM " + m.table("diagnosis_outputs") + " o WHERE NOT EXISTS (SELECT 1 FROM " + m.table("traces") + " b WHERE " + sameSpanKey + ")"
+		// UNION can inherit the result table's binary collation. Keep the
+		// original ordering for the plan digest and group checkpoints.
+		query = "SELECT * FROM (" + query + ") history"
+		order = fmt.Sprintf(" ORDER BY org_id COLLATE %s,space_id COLLATE %s,trace_id COLLATE %s,span_id COLLATE %s",
+			c["org_id"], c["space_id"], c["trace_id"], c["span_id"])
 	}
-	rows, err := m.db.QueryContext(ctx, query+historyOrder)
+	aliases, err := m.traceKeyAliases(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := m.db.QueryContext(ctx, query+order)
 	if err != nil {
 		return nil, err
 	}
@@ -316,7 +332,11 @@ func (m *storageMigration) inventory(ctx context.Context, partial bool) (*invent
 		}
 		for _, e := range group.events {
 			action := "move"
-			if business {
+			if aliases[e.key] {
+				action = "trace_key_conflict"
+				v.counts["trace_key_conflicts"]++
+				v.blocked++
+			} else if business {
 				action = "copy_mixed"
 			} else if e.parent != "" {
 				// A missing business parent may be late. Do not retire that trace ID.

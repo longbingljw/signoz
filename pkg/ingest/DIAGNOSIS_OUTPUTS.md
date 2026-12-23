@@ -98,13 +98,23 @@ Agent's deletion marker applies to a verified link. Without a proven
 generation, any marker in the same organization and Space blocks that trace
 ID. Inspect `unverified_links`, `withdrawn` and `uncertain` in the scan counts.
 
+Upgrade and rollback check the entire trace key before copying any spans.
+If different organization, Space or trace ID values compare equal under
+the business table's collations, the transfer could cross a trace boundary.
+The scanner counts affected outputs in `trace_key_conflicts` and records
+`trace_key_conflict` in the private manifest. Rollback includes collisions
+between outputs even when no business span exists yet. Unrelated business
+traces without diagnosis outputs do not block migration.
+
 The managed scan and locked rollback also compare every output against the
 business row with the same organization, Space, trace ID and span ID. The
 lookup uses the business table's key collations and includes new outputs
-without a mixed locator. Different span IDs and identical retained copies
-are safe. A difference in any transferred column, including `updated_at` or
-NULL versus an empty value, increments `destination_conflicts`. The private
-manifest lists the affected keys as `destination_conflict`. A blocked
+without a mixed locator. Within an exact trace key, different span IDs and
+identical retained copies are safe. A difference in any transferred column,
+including `updated_at` or NULL versus an empty value, increments
+`destination_conflicts` and takes precedence over a trace key conflict for
+that output. The private manifest lists the affected keys as
+`destination_conflict`. A blocked
 rollback leaves both rows intact and the installation ready at stage `done`.
 Investigate the affected keys before retrying. Never overwrite a business
 span to force rollback.

@@ -473,6 +473,104 @@ func TestDiagnosisMigrationDestinationDB(t *testing.T) {
 	}
 }
 
+func TestDiagnosisMigrationTraceKeysDB(t *testing.T) {
+	for _, name := range []string{"SIGNOZ_TEST_SEEKDB_DSN", "SIGNOZ_TEST_OCEANBASE_DSN"} {
+		t.Run(name, func(t *testing.T) {
+			dsn := os.Getenv(name)
+			if dsn == "" {
+				t.Skip("set a disposable test database DSN")
+			}
+			ctx := context.Background()
+			f, m := migrationFixture(t, dsn)
+			_, err := f.db.Exec("ALTER TABLE " + m.table("traces") + " CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci")
+			require.NoError(t, err)
+			td := ptrace.NewTraces()
+			out := historicalSpan(td, 5, false)
+			id := traceIDString(out.TraceID())
+			m.seed(t, td)
+			m.seed(t, testTraceData(deletionAgent{"ORG", "space", "agent-a"}, id, 6, nil))
+
+			// Different span IDs cannot prevent a whole-trace lookup from
+			// crossing Space boundaries. Stop before reserving a migration.
+			var manifest bytes.Buffer
+			m.manifest = json.NewEncoder(&manifest)
+			scan := m.expect(t, "scan", "legacy")
+			require.EqualValues(t, 1, scan.Blocked)
+			require.EqualValues(t, 1, scan.Counts["trace_key_conflicts"])
+			require.Contains(t, manifest.String(), `"action":"trace_key_conflict"`)
+			require.NotContains(t, manifest.String(), "record.body")
+			m.plan = scan.Plan
+			_, err = m.execute(ctx, "apply")
+			require.Error(t, err)
+			require.Empty(t, m.expect(t, "probe", "legacy").Stage)
+			require.Equal(t, 2, f.count(t, "traces", id))
+
+			// The same ambiguity can exist entirely among historical outputs.
+			_, err = f.db.Exec("DELETE FROM "+m.table("traces")+" WHERE span_id=?", spanIDString(pcommon.SpanID{6}))
+			require.NoError(t, err)
+			td = ptrace.NewTraces()
+			historicalSpan(td, 6, false).SetTraceID(out.TraceID())
+			td.ResourceSpans().At(0).Resource().Attributes().PutStr(trustedSpaceIDKey, "space")
+			m.seed(t, td)
+			require.EqualValues(t, 2, m.expect(t, "scan", "legacy").Counts["trace_key_conflicts"])
+
+			// Leave only business rows in the ambiguous group. A migration
+			// of unrelated results must not block or change those rows.
+			m.manifest = nil
+			_, err = f.db.Exec("DELETE FROM "+m.table("traces")+" WHERE trace_id=?", id)
+			require.NoError(t, err)
+			m.seed(t, testTraceData(deletionAgent{"ORG", "space", "agent-a"}, id, 6, nil))
+			m.seed(t, testTraceData(deletionAgent{"ORG", "SPACE", "agent-a"}, id, 7, nil))
+			// These distinct Spaces sort differently under binary ordering.
+			td = ptrace.NewTraces()
+			for i, space := range []string{"Z", "a"} {
+				historicalSpan(td, byte(i+8), false)
+				td.ResourceSpans().At(i).Resource().Attributes().PutStr(trustedSpaceIDKey, space)
+			}
+			m.seed(t, td)
+			m.plan = m.expect(t, "scan", "legacy").Plan
+			interrupt := errors.New("stop after cleaning one trace")
+			m.checkpoint = func(stage string) error {
+				if stage == "cleaning-group" {
+					return interrupt
+				}
+				return nil
+			}
+			_, err = m.execute(ctx, "apply")
+			require.ErrorIs(t, err, interrupt)
+			m.checkpoint = nil
+			ready := m.expect(t, "resume", "ready")
+			f.restartAfterMigration(t)
+			require.Equal(t, 2, f.count(t, "traces", id))
+			require.NoError(t, m.checkRollback(ctx, &ready))
+			require.Zero(t, ready.Blocked)
+
+			// Two output-only spellings would collide after restoring the
+			// first one. A third output aliases a different business span.
+			td = ptrace.NewTraces()
+			first := historicalSpan(td, 10, false)
+			historicalSpan(td, 11, false).SetTraceID(first.TraceID())
+			td.ResourceSpans().At(1).Resource().Attributes().PutStr(trustedSpaceIDKey, "space")
+			live := historicalSpan(td, 12, false)
+			postSplit(t, f, td, 200)
+			require.Equal(t, 200, f.sendTraces(deletionAgent{"ORG", "space", "agent-a"}, traceIDString(live.TraceID()), 13, nil).Code)
+			manifest.Reset()
+			m.manifest = json.NewEncoder(&manifest)
+			require.NoError(t, m.checkRollback(ctx, &ready))
+			require.EqualValues(t, 3, ready.Blocked)
+			require.EqualValues(t, 3, ready.Counts["trace_key_conflicts"])
+			require.Equal(t, 3, strings.Count(manifest.String(), `"action":"trace_key_conflict"`))
+			m.manifest = nil
+			locked, err := m.execute(ctx, "rollback")
+			require.ErrorContains(t, err, "ambiguous trace key")
+			require.Equal(t, ready.Counts, locked.Counts)
+			require.Equal(t, "done", m.expect(t, "verify", "ready").Stage)
+			require.Zero(t, f.count(t, "traces", traceIDString(first.TraceID())))
+			f.restartAfterMigration(t)
+		})
+	}
+}
+
 func TestDiagnosisMigrationMixedDB(t *testing.T) {
 	for _, name := range []string{"SIGNOZ_TEST_SEEKDB_DSN", "SIGNOZ_TEST_OCEANBASE_DSN"} {
 		t.Run(name, func(t *testing.T) {

@@ -66,13 +66,19 @@ func (m *storageMigration) reconcile(ctx context.Context, v *inventory, clean bo
 	if len(outputs) != len(v.groups) {
 		return errors.New("unexpected output groups")
 	}
-	for i, group := range outputs {
-		expected := v.groups[i]
-		if group.key != expected.key || len(group.events) != len(expected.events) {
+	// The legacy and result tables need not sort distinct keys the same way.
+	expectedGroups := make(map[traceSourceKey][]historyEvent, len(v.groups))
+	for _, g := range v.groups {
+		expectedGroups[g.key] = g.events
+	}
+	for _, group := range outputs {
+		expected, ok := expectedGroups[group.key]
+		if !ok || len(group.events) != len(expected) {
 			return errors.New("output key set mismatch")
 		}
+		delete(expectedGroups, group.key)
 		for j, e := range group.events {
-			if e.digest != expected.events[j].digest {
+			if e.digest != expected[j].digest {
 				return errors.New("output content mismatch")
 			}
 		}
@@ -138,34 +144,90 @@ func (m *storageMigration) verifyLocations(ctx context.Context, comparePayload b
 	return nil
 }
 
-// The result table uses utf8mb4_bin. A plain join can therefore miss a
-// business key that readGroup would find under a case-insensitive collation.
-// Apply each destination column's collation to the output side of the join.
-func (m *storageMigration) rollbackSpanKey(ctx context.Context) (string, error) {
+// Result keys use utf8mb4_bin. Match each business column's comparison
+// rules when projecting them back into the legacy key space.
+type businessCollations map[string]string
+
+func (m *storageMigration) businessCollations(ctx context.Context) (businessCollations, error) {
 	rows, err := m.db.QueryContext(ctx, `SELECT COLUMN_NAME,COLLATION_NAME FROM information_schema.COLUMNS
  WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME IN ('org_id','space_id','trace_id','span_id')`, m.prefix+"_traces")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer rows.Close()
-	var conditions []string
+	columns := businessCollations{}
 	for rows.Next() {
 		var name, collation string
 		if err := rows.Scan(&name, &collation); err != nil {
-			return "", err
+			return nil, err
 		}
 		if !tablePrefixPattern.MatchString(name) || !tablePrefixPattern.MatchString(collation) {
-			return "", errors.New("invalid destination key metadata")
+			return nil, errors.New("invalid destination key metadata")
 		}
-		conditions = append(conditions, "b."+name+"=o."+name+" COLLATE "+collation)
+		columns[name] = collation
 	}
 	if err := rows.Err(); err != nil {
-		return "", err
+		return nil, err
 	}
-	if len(conditions) != 4 {
-		return "", errors.New("incomplete destination key metadata")
+	for _, name := range []string{"org_id", "space_id", "trace_id", "span_id"} {
+		if columns[name] == "" {
+			return nil, errors.New("incomplete destination key metadata")
+		}
 	}
-	return strings.Join(conditions, " AND "), nil
+	return columns, nil
+}
+
+func (c businessCollations) spanJoin() string {
+	var conditions []string
+	for _, name := range []string{"org_id", "space_id", "trace_id", "span_id"} {
+		conditions = append(conditions, "b."+name+"=o."+name+" COLLATE "+c[name])
+	}
+	return strings.Join(conditions, " AND ")
+}
+
+// readGroup locks all spans under one trace key. Find every spelling of a
+// key that would make that read cross a byte-exact identity boundary, even
+// when the span IDs differ. Only the key columns participate in this scan.
+func (m *storageMigration) traceKeyAliases(ctx context.Context, c businessCollations) (map[traceSourceKey]bool, error) {
+	keys := "SELECT org_id,space_id,trace_id FROM " + m.table("traces")
+	if c != nil {
+		// Once copying has finished, all results are in the split table.
+		// Two outputs can collide on restore even with no business rows.
+		keys = fmt.Sprintf(`SELECT org_id COLLATE %s AS org_id, space_id COLLATE %s AS space_id,
+ trace_id COLLATE %s AS trace_id FROM %s`, c["org_id"], c["space_id"], c["trace_id"], m.table("diagnosis_outputs"))
+	}
+	const variants = "SELECT DISTINCT BINARY k.org_id,BINARY k.space_id,BINARY k.trace_id FROM trace_keys k"
+	query := "WITH trace_keys AS (" + keys + ") " + variants + `
+ JOIN (SELECT org_id,space_id,trace_id FROM trace_keys GROUP BY org_id,space_id,trace_id
+ HAVING MIN(BINARY org_id)<>MAX(BINARY org_id) OR MIN(BINARY space_id)<>MAX(BINARY space_id)
+ OR MIN(BINARY trace_id)<>MAX(BINARY trace_id)) a USING (org_id,space_id,trace_id)`
+	if c != nil {
+		query += " UNION ALL " + variants + " WHERE EXISTS (SELECT 1 FROM " + m.table("traces") + ` b
+ WHERE b.org_id=k.org_id AND b.space_id=k.space_id AND b.trace_id=k.trace_id
+ AND (BINARY b.org_id<>BINARY k.org_id OR BINARY b.space_id<>BINARY k.space_id OR BINARY b.trace_id<>BINARY k.trace_id))`
+	}
+	rows, err := m.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	aliases := make(map[traceSourceKey]bool)
+	for rows.Next() {
+		var k traceSourceKey
+		if err := rows.Scan(&k.OrgID, &k.SpaceID, &k.TraceID); err != nil {
+			return nil, err
+		}
+		aliases[k] = true
+	}
+	return aliases, rows.Err()
+}
+
+func (dest *historyRow) conflictsWith(e historyEvent) bool {
+	if dest[0] == nil { // org_id is NOT NULL on a match.
+		return false
+	}
+	digest, _ := dest.fingerprint()
+	return digest != e.digest
 }
 
 func (m *storageMigration) readOutputs(ctx context.Context, rollback *inventory) ([]historyGroup, error) {
@@ -173,8 +235,13 @@ func (m *storageMigration) readOutputs(ctx context.Context, rollback *inventory)
 	args := output.scanArgs()
 	outputs := "SELECT " + migrationColumns + " FROM " + m.table("diagnosis_outputs")
 	query := outputs + historyOrder
+	var aliases map[traceSourceKey]bool
 	if rollback != nil {
-		key, err := m.rollbackSpanKey(ctx)
+		c, err := m.businessCollations(ctx)
+		if err != nil {
+			return nil, err
+		}
+		aliases, err = m.traceKeyAliases(ctx, c)
 		if err != nil {
 			return nil, err
 		}
@@ -182,7 +249,7 @@ func (m *storageMigration) readOutputs(ctx context.Context, rollback *inventory)
 		// mixed locator. Compare the same columns as transferGroup in one
 		// read, excluding generated business projection columns.
 		query = "SELECT o.*,b.* FROM (" + outputs + ") o LEFT JOIN (SELECT " + migrationColumns +
-			" FROM " + m.table("traces") + ") b ON " + key +
+			" FROM " + m.table("traces") + ") b ON " + c.spanJoin() +
 			" ORDER BY o.org_id,o.space_id,o.trace_id,o.span_id"
 		args = append(args, dest.scanArgs()...)
 	}
@@ -197,11 +264,18 @@ func (m *storageMigration) readOutputs(ctx context.Context, rollback *inventory)
 			return nil, err
 		}
 		e := output.event()
-		if rollback != nil && dest[0] != nil { // org_id is NOT NULL on a match.
-			if digest, _ := dest.fingerprint(); digest != e.digest {
+		if rollback != nil {
+			// Count a conflicting four-column key only once.
+			action := ""
+			if dest.conflictsWith(e) {
+				action = "destination_conflict"
+			} else if aliases[e.key] {
+				action = "trace_key_conflict"
+			}
+			if action != "" {
 				rollback.blocked++
-				rollback.counts["destination_conflicts"]++
-				if err := m.eventReport(e, "destination_conflict"); err != nil {
+				rollback.counts[action+"s"]++
+				if err := m.eventReport(e, action); err != nil {
 					return nil, err
 				}
 			}
@@ -419,6 +493,8 @@ func (m *storageMigration) rollback(ctx context.Context, r *migrationReport) err
 			r.Reason = "rollback requires idle writers and verified source links"
 			if r.Counts["destination_conflicts"] != 0 {
 				r.Reason = "conflicting destination span detected before rollback"
+			} else if r.Counts["trace_key_conflicts"] != 0 {
+				r.Reason = "ambiguous trace key detected before rollback"
 			}
 			return errors.New(r.Reason)
 		}
